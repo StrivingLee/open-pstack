@@ -440,6 +440,22 @@ describe('ACP stream and native artifact parsing', () => {
     ].join('\n');
     expect(() => parseAgy(conflictingInSingleOutput, 0, 1, PLUGINS_JSON, PARENT_TRANSCRIPT, mismatchedChildBundle)).toThrow('agy-conflicting-spawn-id');
 
+    const conflictingInStringifiedOutput = [
+      ...baseHandshake(),
+      acpCall(MAIN, 'sub1', 'invoke_subagent', { TypeName: 'poteto-agent', Role: 'lane-1', Prompt: 'Read /f/marker-1.txt' }),
+      acpDone(MAIN, 'sub1', JSON.stringify({ conversationId: CHILD_1, conversation_id: CHILD_2 }), 'completed'),
+      promptEnd(USAGE),
+    ].join('\n');
+    expect(() => parseAgy(conflictingInStringifiedOutput, 0, 1, PLUGINS_JSON, PARENT_TRANSCRIPT, mismatchedChildBundle)).toThrow('agy-conflicting-spawn-id');
+
+    const conflictingInPlainTextOutput = [
+      ...baseHandshake(),
+      acpCall(MAIN, 'sub1', 'invoke_subagent', { TypeName: 'poteto-agent', Role: 'lane-1', Prompt: 'Read /f/marker-1.txt' }),
+      acpDone(MAIN, 'sub1', `spawned conversationId=${CHILD_1} conversation_id=${CHILD_2}`, 'completed'),
+      promptEnd(USAGE),
+    ].join('\n');
+    expect(() => parseAgy(conflictingInPlainTextOutput, 0, 1, PLUGINS_JSON, PARENT_TRANSCRIPT, mismatchedChildBundle)).toThrow('agy-conflicting-spawn-id');
+
     const nonzeroThenZeroExit = [
       ...baseHandshake(),
       acpCall(MAIN, 'c1', 'run_command', { CommandLine: 'pstack-runner --parent agy' }),

@@ -751,13 +751,19 @@ function extractSpawnedChildId(output: unknown): string | undefined {
     return [...found][0];
   }
   if (typeof output === 'string' && output.trim()) {
+    let parsed: unknown;
+    let isJson = false;
     try {
-      const parsed = JSON.parse(output);
-      return extractSpawnedChildId(parsed);
-    } catch {
-      const match = /\bconversationId["':=\s]+([A-Za-z0-9][A-Za-z0-9_-]{0,127})\b/.exec(output);
-      if (match) return match[1]!;
+      parsed = JSON.parse(output);
+      isJson = true;
+    } catch {}
+    if (isJson) return extractSpawnedChildId(parsed);
+    const found = new Set<string>();
+    for (const match of output.matchAll(/\b(?:conversationId|conversation_id|subagentId)["':=\s]+([A-Za-z0-9][A-Za-z0-9_-]{0,127})\b/g)) {
+      if (match[1]) found.add(match[1]);
     }
+    if (found.size > 1) throw new Error('agy-conflicting-spawn-id');
+    return [...found][0];
   }
   return undefined;
 }
