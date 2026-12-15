@@ -328,7 +328,8 @@ describe("hand-written dispatch and setup rules", () => {
     expect(native).toContain("`pstack-<family>-<effort>`");
     expect(native).toContain("`spawn_subagent`");
     expect(native).toContain("A headless Grok parent uses auto mode");
-    expect(dispatch).toContain("--parent <claude|codex|grok>");
+    expect(native).toContain("`invoke_subagent` with `TypeName: poteto-agent`");
+    expect(dispatch).toContain("--parent <claude|codex|grok|agy>");
   });
 
   it("normalizes rolling-alias pins and keeps predecessors before any runtime route", () => {
