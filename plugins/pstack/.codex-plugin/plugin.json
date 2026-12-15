@@ -18,6 +18,7 @@
     "unslop"
   ],
   "skills": "./skills/",
+  "hooks": "./hooks/claude-hooks.json",
   "interface": {
     "logo": "./assets/logo.png",
     "displayName": "pstack",
