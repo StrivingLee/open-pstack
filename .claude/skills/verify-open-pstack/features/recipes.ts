@@ -1711,43 +1711,82 @@ export function agyReceipt(
     throw new Error(`receipt-argv-missing:${lane.provider}`);
   }
   const argv = receipt.argv as string[];
-  const hasFlagPair = (flag: string, value: string): boolean => argv.some((arg, i) =>
-    (arg === flag && argv[i + 1] === value) || arg === `${flag}=${value}`);
+  const collectFlagValues = (flags: readonly string[], errCode: string): string[] => {
+    const values: string[] = [];
+    for (let i = 0; i < argv.length; i++) {
+      const arg = argv[i]!;
+      let matched = false;
+      for (const flag of flags) {
+        if (arg === flag) {
+          const next = argv[i + 1];
+          if (next === undefined || next.startsWith('-')) throw new Error(errCode);
+          values.push(next);
+          i++;
+          matched = true;
+          break;
+        }
+        if (arg.startsWith(`${flag}=`)) {
+          values.push(arg.slice(flag.length + 1));
+          matched = true;
+          break;
+        }
+      }
+      if (matched) continue;
+    }
+    return values;
+  };
+  const hasFlagOccurrence = (flags: readonly string[]): boolean =>
+    argv.some(arg => flags.some(flag => arg === flag || arg.startsWith(`${flag}=`)));
+
   if (lane.provider === 'agy') {
-    if (!hasFlagPair('--model', lane.cliModel ?? lane.model)) {
+    const models = collectFlagValues(['--model'], 'agy-self-lane-variant-mismatch');
+    if (models.length !== 1 || models[0] !== (lane.cliModel ?? lane.model)) {
       throw new Error('agy-self-lane-variant-mismatch');
     }
-    if (!hasFlagPair('--input-format', 'stream-json') || !hasFlagPair('--output-format', 'stream-json')) {
+    const inputFormats = collectFlagValues(['--input-format'], 'agy-self-lane-format-mismatch');
+    const outputFormats = collectFlagValues(['--output-format'], 'agy-self-lane-format-mismatch');
+    if (inputFormats.length !== 1 || inputFormats[0] !== 'stream-json' ||
+        outputFormats.length !== 1 || outputFormats[0] !== 'stream-json') {
       throw new Error('agy-self-lane-format-mismatch');
     }
-    if (argv.some(arg => arg === '--effort' || arg.startsWith('--effort='))) {
+    if (hasFlagOccurrence(['--effort'])) {
       throw new Error('agy-self-lane-effort-flag-forbidden');
     }
-    if (argv.some(arg => arg === '--dangerously-skip-permissions' || arg === '--mode=accept-edits' || arg === '--mode=auto')) {
+    if (hasFlagOccurrence(['--dangerously-skip-permissions', '--mode'])) {
       throw new Error('agy-self-lane-unsafe-access');
     }
   } else if (lane.provider === 'codex') {
-    if (!argv.includes('exec') || !argv.includes('--json') || !hasFlagPair('--sandbox', 'read-only')) {
+    const sandboxes = collectFlagValues(['--sandbox', '-s'], 'codex-lane-argv-access-mismatch');
+    if (!argv.includes('exec') || !argv.includes('--json') || sandboxes.length !== 1 || sandboxes[0] !== 'read-only') {
       throw new Error('codex-lane-argv-access-mismatch');
     }
-    if (argv.some(arg => arg === '--dangerously-bypass-approvals-and-sandbox' || arg.includes('danger-full-access') || arg.includes('workspace-write'))) {
+    if (hasFlagOccurrence(['--dangerously-bypass-approvals-and-sandbox', '--full-auto']) ||
+        argv.some(arg => arg.includes('danger-full-access') || arg.includes('workspace-write'))) {
       throw new Error('codex-lane-argv-unsafe-access');
     }
-    if (!hasFlagPair('--model', lane.model)) {
+    const models = collectFlagValues(['--model', '-m'], 'codex-lane-argv-model-mismatch');
+    if (models.length !== 1 || models[0] !== lane.model) {
       throw new Error('codex-lane-argv-model-mismatch');
     }
-    const hasEffort = argv.some((arg, i) =>
-      (arg === '--config' || arg === '-c') &&
-      (argv[i + 1] === `model_reasoning_effort=${JSON.stringify(lane.effort)}` || argv[i + 1] === `model_reasoning_effort=${lane.effort}`));
-    if (!hasEffort) {
+    const configs = collectFlagValues(['--config', '-c'], 'codex-lane-argv-effort-mismatch');
+    const effortConfigs = configs.filter(val => /^model_reasoning_effort\s*=/.test(val.trim()));
+    if (effortConfigs.length !== 1 ||
+        (effortConfigs[0] !== `model_reasoning_effort=${JSON.stringify(lane.effort)}` &&
+         effortConfigs[0] !== `model_reasoning_effort=${lane.effort}`)) {
       throw new Error('codex-lane-argv-effort-mismatch');
     }
   } else if (lane.provider === 'claude') {
-    if (!hasFlagPair('--permission-mode', 'plan') || !hasFlagPair('--model', lane.model) || !hasFlagPair('--effort', lane.effort)) {
-      throw new Error('claude-lane-argv-mismatch');
-    }
-    if (argv.some(arg => arg === '--dangerously-skip-permissions' || arg.includes('bypassPermissions') || arg.includes('acceptEdits'))) {
+    if (hasFlagOccurrence(['--dangerously-skip-permissions', '--allow-dangerously-skip-permissions']) ||
+        argv.some(arg => arg.includes('bypassPermissions') || arg.includes('acceptEdits'))) {
       throw new Error('claude-lane-argv-unsafe-access');
+    }
+    const permModes = collectFlagValues(['--permission-mode'], 'claude-lane-argv-mismatch');
+    const models = collectFlagValues(['--model'], 'claude-lane-argv-mismatch');
+    const efforts = collectFlagValues(['--effort'], 'claude-lane-argv-mismatch');
+    if (permModes.length !== 1 || permModes[0] !== 'plan' ||
+        models.length !== 1 || models[0] !== lane.model ||
+        efforts.length !== 1 || efforts[0] !== lane.effort) {
+      throw new Error('claude-lane-argv-mismatch');
     }
   }
 }

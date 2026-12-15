@@ -16,7 +16,10 @@ const FILE_PATH_KEYS = ['Path', 'AbsolutePath', 'target_file', 'file_path', 'Dir
 const SENDER_KEYS = ['sender', 'senderConversationId', 'sender_conversation_id', 'senderId', 'from'] as const;
 const RECIPIENT_KEYS = ['recipient', 'recipientConversationId', 'recipient_conversation_id', 'recipientId', 'to'] as const;
 const DELIVERY_TIMESTAMP_KEYS = ['delivered_at', 'deliveredAt', 'completed_at', 'completedAt', 'timestamp'] as const;
-const CREATION_TIMESTAMP_KEYS = ['created_at', 'createdAt'] as const;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 type Message = Record<string, any>;
 
@@ -627,9 +630,16 @@ export async function agySession(options: AgySessionOptions): Promise<{ exitCode
 
   const files = [pluginsFile];
   const brainRoot = join(options.geminiDir, 'antigravity-cli/brain');
-  const parentTranscriptSrc = join(brainRoot, sessionId, '.system_generated/logs/transcript.jsonl');
-  const parentInfo = await lstat(parentTranscriptSrc).catch(() => undefined);
-  if (!parentInfo || parentInfo.isSymbolicLink() || !parentInfo.isFile()) throw new Error('agy-native-transcript-missing');
+  const pickTranscript = async (convId: string): Promise<string | undefined> => {
+    for (const file of ['transcript_full.jsonl', 'transcript.jsonl']) {
+      const candidate = join(brainRoot, convId, '.system_generated/logs', file);
+      const info = await lstat(candidate).catch(() => undefined);
+      if (info && !info.isSymbolicLink() && info.isFile()) return candidate;
+    }
+    return undefined;
+  };
+  const parentTranscriptSrc = await pickTranscript(sessionId);
+  if (!parentTranscriptSrc) throw new Error('agy-native-transcript-missing');
   const nativeTranscriptFile = `${options.prefix}.transcript.jsonl`;
   await copyFile(parentTranscriptSrc, nativeTranscriptFile);
   files.push(nativeTranscriptFile);
@@ -648,9 +658,8 @@ export async function agySession(options: AgySessionOptions): Promise<{ exitCode
     if (!SAFE_CONVERSATION_ID.test(childId)) throw new Error(`agy-subagent-id-invalid:${childId}`);
     if (seenChildIds.has(childId)) throw new Error(`agy-subagent-id-duplicate:${childId}`);
     seenChildIds.add(childId);
-    const childSrc = join(brainRoot, childId, '.system_generated/logs/transcript.jsonl');
-    const childInfo = await lstat(childSrc).catch(() => undefined);
-    if (childInfo && !childInfo.isSymbolicLink() && childInfo.isFile()) {
+    const childSrc = await pickTranscript(childId);
+    if (childSrc) {
       const childCopy = `${options.prefix}.child-${childId}.jsonl`;
       await copyFile(childSrc, childCopy);
       files.push(childCopy);
@@ -710,20 +719,19 @@ function parseTimestampValue(raw: unknown): number | undefined {
   return undefined;
 }
 
-function extractTimestampMs(obj: unknown): number | undefined {
+function extractDeliveryTimestampMs(obj: unknown): number | undefined {
   if (!isPlainObject(obj)) return undefined;
   const delivery: number[] = [];
   for (const key of DELIVERY_TIMESTAMP_KEYS) {
     const parsed = parseTimestampValue(obj[key]);
     if (parsed !== undefined) delivery.push(parsed);
   }
-  if (delivery.length > 0) return Math.max(...delivery);
-  const created: number[] = [];
-  for (const key of CREATION_TIMESTAMP_KEYS) {
-    const parsed = parseTimestampValue(obj[key]);
-    if (parsed !== undefined) created.push(parsed);
-  }
-  return created.length > 0 ? Math.max(...created) : undefined;
+  return delivery.length > 0 ? Math.max(...delivery) : undefined;
+}
+
+function extractStepStartTimestampMs(obj: unknown): number | undefined {
+  if (!isPlainObject(obj)) return undefined;
+  return extractDeliveryTimestampMs(obj) ?? parseTimestampValue(obj.created_at) ?? parseTimestampValue(obj.createdAt);
 }
 
 function unwrapUserRequest(content: string): string {
@@ -752,7 +760,7 @@ function extractSpawnedChildId(output: unknown): string | undefined {
 interface ValidatedInboxMessage {
   sender: string;
   text: string;
-  createdAtMs?: number;
+  deliveredAtMs?: number;
   afterSeq?: number;
 }
 
@@ -782,7 +790,7 @@ function validateInboxMessages(messages: unknown[], mainSessionId: string, known
     const text = extractMessageText(raw);
     if (!text) throw new Error(`agy-inbox-empty:${sender}`);
     const afterSeq = typeof raw.afterSeq === 'number' && Number.isFinite(raw.afterSeq) ? raw.afterSeq : undefined;
-    validated.push({ sender, text, createdAtMs: extractTimestampMs(raw), afterSeq });
+    validated.push({ sender, text, deliveredAtMs: extractDeliveryTimestampMs(raw), afterSeq });
   }
   return validated;
 }
@@ -825,6 +833,8 @@ interface TrackedParentCall {
   terminal?: 'completed' | 'failed';
   denied?: boolean;
   exitFailed?: boolean;
+  explicitChildId?: string;
+  parentStepIndex?: number;
   output?: unknown;
   startedSeq: number;
   completedSeq?: number;
@@ -931,6 +941,9 @@ export function parseAgy(
             status: existing?.status,
             terminal: existing?.terminal,
             denied: existing?.denied,
+            exitFailed: existing?.exitFailed,
+            explicitChildId: existing?.explicitChildId,
+            parentStepIndex: existing?.parentStepIndex,
             output: existing?.output,
             startedSeq: existing?.startedSeq ?? seq,
             completedSeq: existing?.completedSeq,
@@ -978,6 +991,13 @@ export function parseAgy(
               throw new Error(`agy-conflicting-tool-terminal:${toolId}`);
             }
             const exitFailed = Boolean(existing?.exitFailed || incomingExitFailed);
+            const incomingChildId = name === 'invoke_subagent' && hasRawOutput
+              ? extractSpawnedChildId(update.rawOutput)
+              : undefined;
+            if (incomingChildId && existing?.explicitChildId && existing.explicitChildId !== incomingChildId) {
+              throw new Error(`agy-conflicting-spawn-id:${toolId}`);
+            }
+            const explicitChildId = existing?.explicitChildId ?? incomingChildId;
             const output = hasRawOutput ? update.rawOutput : existing?.output;
             const incomingStatus = typeof update.status === 'string' ? update.status : undefined;
 
@@ -1011,6 +1031,8 @@ export function parseAgy(
               terminal,
               denied: existing?.denied,
               exitFailed,
+              explicitChildId,
+              parentStepIndex: existing?.parentStepIndex,
               output,
               startedSeq: existing?.startedSeq ?? seq,
               completedSeq,
@@ -1104,7 +1126,8 @@ export function parseAgy(
         const matchIdx = orderedParentCalls.findIndex(([, c], i) => i >= parentCallCursor && c.name === rawTool.name);
         if (matchIdx >= 0) {
           const [, matchedCall] = orderedParentCalls[matchIdx]!;
-          const stepTs = extractTimestampMs(step);
+          matchedCall.parentStepIndex = stepIdx;
+          const stepTs = extractStepStartTimestampMs(step);
           if (stepTs !== undefined) matchedCall.startedAtMs ??= stepTs;
           maxSeq = Math.max(maxSeq, matchedCall.completedSeq ?? matchedCall.startedSeq);
           parentCallCursor = matchIdx + 1;
@@ -1144,7 +1167,7 @@ export function parseAgy(
     const role = typeof meta.subagentDescriptor?.role === 'string' ? meta.subagentDescriptor.role.trim() : '';
 
     const remaining = invokeCalls.filter(([id]) => !usedInvokeIds.has(id));
-    const byId = remaining.filter(([, call]) => extractSpawnedChildId(call.output) === childId);
+    const byId = remaining.filter(([, call]) => call.explicitChildId === childId);
     let matched: [string, TrackedParentCall] | undefined;
     if (byId.length > 1) throw new Error(`agy-child-ambiguous:${childId}`);
     if (byId.length === 1) {
@@ -1157,7 +1180,7 @@ export function parseAgy(
     } else {
       if (!typeName || !role) throw new Error(`agy-child-descriptor-incomplete:${childId}`);
       const byTuple = remaining.filter(([, call]) =>
-        extractSpawnedChildId(call.output) === undefined &&
+        call.explicitChildId === undefined &&
         typeof call.input.TypeName === 'string' && call.input.TypeName.trim() === typeName &&
         typeof call.input.Role === 'string' && call.input.Role.trim() === role &&
         typeof call.input.Prompt === 'string' && call.input.Prompt.trim().length > 0 &&
@@ -1210,7 +1233,7 @@ export function parseAgy(
           const text = extractMessageText(input);
           if (!text) throw new Error(`agy-child-send-empty:${childId}`);
           sentMessages.push(text);
-          const sendTs = extractTimestampMs(generic) ?? extractTimestampMs(step);
+          const sendTs = extractDeliveryTimestampMs(generic) ?? extractDeliveryTimestampMs(step);
           if (sendTs !== undefined) sendTimestamps.push(sendTs);
         }
       }
@@ -1227,22 +1250,35 @@ export function parseAgy(
 
     const candidateTimes = [
       ...sendTimestamps,
-      ...childInbox.map(m => m.createdAtMs).filter((t): t is number => t !== undefined),
+      ...childInbox.map(m => m.deliveredAtMs).filter((t): t is number => t !== undefined),
     ];
+    const senderTokenPattern = new RegExp(`(?:^|\\s)sender=${escapeRegExp(childId)}(?=$|\\s)`);
     let wakeupStepIndex: number | undefined;
     for (const [idx, step] of parentSteps.entries()) {
       const sIdx = typeof step.step_index === 'number' ? step.step_index : idx;
+      if (sIdx <= 0) continue;
+      const isSystemStep = step.type === 'SYSTEM_MESSAGE' ||
+        (step.source === 'SYSTEM' && step.type !== 'USER_INPUT' && step.type !== 'PLANNER_RESPONSE');
+      if (!isSystemStep) continue;
       const content = typeof step.content === 'string' ? step.content : '';
-      if (step.sender === childId || step.senderConversationId === childId || content.includes(`sender=${childId}`) ||
-          (sIdx > 0 && step.type !== 'PLANNER_RESPONSE' && content.includes('<SYSTEM_MESSAGE>') && childInbox.some(m => content.includes(m.text)))) {
+      const exactStructuredSender = step.sender === childId || step.senderConversationId === childId;
+      const exactSystemMessage = content.includes('<SYSTEM_MESSAGE>') &&
+        senderTokenPattern.test(content) &&
+        childInbox.some(m => content.includes(m.text));
+      if (exactStructuredSender || exactSystemMessage) {
         wakeupStepIndex = wakeupStepIndex === undefined ? sIdx : Math.max(wakeupStepIndex, sIdx);
-        const wakeupTs = extractTimestampMs(step);
+        const wakeupTs = extractDeliveryTimestampMs(step) ??
+          (step.type === 'SYSTEM_MESSAGE' && step.source === 'SYSTEM'
+            ? (parseTimestampValue(step.created_at) ?? parseTimestampValue(step.createdAt))
+            : undefined);
         if (wakeupTs !== undefined) candidateTimes.push(wakeupTs);
       }
     }
     const settledAtMs = candidateTimes.length > 0 ? Math.max(...candidateTimes) : undefined;
     const hasAfterSeq = childInbox.some(m => m.afterSeq !== undefined);
-    const hasOrderProof = hasAfterSeq || wakeupStepIndex !== undefined || settledAtMs !== undefined;
+    const hasWakeupOrderProof = wakeupStepIndex !== undefined &&
+      [...parentStepMaxCompletedSeq.keys()].some(stepIdx => stepIdx > wakeupStepIndex!);
+    const hasOrderProof = hasAfterSeq || hasWakeupOrderProof || settledAtMs !== undefined;
 
     let settledSeq: number | undefined;
     if (hasOrderProof) {
@@ -1250,9 +1286,15 @@ export function parseAgy(
       for (const msg of childInbox) {
         if (msg.afterSeq !== undefined) settledSeq = Math.max(settledSeq, msg.afterSeq + 1);
       }
-      if (wakeupStepIndex !== undefined) {
+      if (wakeupStepIndex !== undefined && hasWakeupOrderProof) {
         for (const [stepIdx, maxCompleted] of parentStepMaxCompletedSeq) {
           if (stepIdx < wakeupStepIndex) settledSeq = Math.max(settledSeq, maxCompleted + 1);
+        }
+        for (const [otherId, otherCall] of calls) {
+          if (otherId === invokeId) continue;
+          if (otherCall.parentStepIndex === undefined || otherCall.parentStepIndex <= wakeupStepIndex) {
+            settledSeq = Math.max(settledSeq, (otherCall.completedSeq ?? otherCall.startedSeq) + 1);
+          }
         }
       }
       if (settledAtMs !== undefined) {
