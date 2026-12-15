@@ -105,7 +105,7 @@ test('parent doctor checks agy only when an agy feature is named, using isolated
   const run: Command = async (args, options) => {
     calls.push({ args, home: options?.env?.HOME, agyConfig: options?.env?.AGY_CONFIG_DIR });
     if (args.join(' ') === 'agy acp --help') return '--gemini-dir --app-data-dir --stdio';
-    if (args.join(' ') === 'agy plugin validate --help') return '--strict --json';
+    if (args.join(' ') === 'agy plugin --help') return 'install list [--json] validate --strict --json';
     if (args.join(' ') === 'claude auth status') return '{"loggedIn": true}';
     return capability(args)!;
   };
@@ -116,7 +116,7 @@ test('parent doctor checks agy only when an agy feature is named, using isolated
   const agyRoot = await fixture();
   await doctor(agyRoot, run, 'darwin', false, ['agy'], async (p) => { probes.push(p); });
   const agyCalls = calls.filter(c => c.args[0] === 'agy');
-  expect(agyCalls.map(c => c.args.join(' '))).toEqual(['agy --version', 'agy acp --help', 'agy plugin validate --help']);
+  expect(agyCalls.map(c => c.args.join(' '))).toEqual(['agy --version', 'agy acp --help', 'agy plugin --help']);
   for (const call of agyCalls) {
     expect(call.home).toBe(join(agyRoot, 'probe-agy-home'));
     expect(call.agyConfig).toBeUndefined();
@@ -136,6 +136,6 @@ test('parent doctor checks agy only when an agy feature is named, using isolated
     .rejects.toBeInstanceOf(LoginRequired);
   await expect(doctor(await fixture(), async (args, opt) => args.join(' ') === 'agy acp --help' ? '--stdio' : run(args, opt), 'darwin', false, ['agy'], async () => {}))
     .rejects.toThrow('Antigravity ACP missing --gemini-dir');
-  await expect(doctor(await fixture(), async (args, opt) => args.join(' ') === 'agy plugin validate --help' ? '--json' : run(args, opt), 'darwin', false, ['agy'], async () => {}))
-    .rejects.toThrow('Antigravity plugin validate missing --strict');
+  await expect(doctor(await fixture(), async (args, opt) => args.join(' ') === 'agy plugin --help' ? 'install list [--json] validate --json' : run(args, opt), 'darwin', false, ['agy'], async () => {}))
+    .rejects.toThrow('Antigravity plugin CLI missing --strict');
 });

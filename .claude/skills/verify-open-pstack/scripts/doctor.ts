@@ -36,16 +36,16 @@ export async function doctor(root: string, run: Command = command, platform = pr
       for (const dir of ['tmp', '.config/gh', '.cache']) await mkdir(join(agyHome, dir), { recursive: true, mode: 0o700 });
       const agyCapEnv = agyInstallEnv(agyHome);
       checks.agy = (await run(['agy', '--version'], { env: agyCapEnv })).trim();
-      const acpHelp = await run(['agy', 'acp', '--help'], { env: agyCapEnv });
+      const acpHelp = await run(['agy', 'acp', '--help'], { env: agyCapEnv, mergeStderr: true });
       for (const flag of ['--gemini-dir', '--app-data-dir', '--stdio']) {
         if (!acpHelp.includes(flag)) throw new Error(`Antigravity ACP missing ${flag}`);
       }
       checks['agy acp --help'] = acpHelp;
-      const validateHelp = await run(['agy', 'plugin', 'validate', '--help'], { env: agyCapEnv });
-      for (const flag of ['--strict', '--json']) {
-        if (!validateHelp.includes(flag)) throw new Error(`Antigravity plugin validate missing ${flag}`);
+      const pluginHelp = await run(['agy', 'plugin', '--help'], { env: agyCapEnv, mergeStderr: true });
+      for (const token of ['install', 'list [--json]', 'validate', '--strict', '--json']) {
+        if (!pluginHelp.includes(token)) throw new Error(`Antigravity plugin CLI missing ${token}`);
       }
-      checks['agy plugin validate --help'] = validateHelp;
+      checks['agy plugin --help'] = pluginHelp;
     }
     const claude = await run(['claude', '--help'], { env });
     for (const flag of ['--plugin-dir', '--settings']) if (!claude.includes(flag)) throw new Error(`Claude isolation missing ${flag}`);

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir, open, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
-export type Command = (args: string[], options?: { cwd?: string; env?: Record<string, string>; allowInterrupted?: boolean }) => Promise<string>;
+export type Command = (args: string[], options?: { cwd?: string; env?: Record<string, string>; allowInterrupted?: boolean; mergeStderr?: boolean }) => Promise<string>;
 export const interruption = new AbortController();
 const activeCommands = new Map<number, Promise<number>>();
 let interrupting: Promise<void> | undefined;
@@ -30,7 +30,7 @@ export const command: Command = async (args, options = {}) => {
     const code = await child.exited;
     if (!options.allowInterrupted) interruption.signal.throwIfAborted();
     if (code !== 0) throw new Error(`${args[0]} failed: ${error}`);
-    return output;
+    return options.mergeStderr ? (output && error ? `${output}\n${error}` : output || error) : output;
   } finally {
     activeCommands.delete(child.pid);
   }
