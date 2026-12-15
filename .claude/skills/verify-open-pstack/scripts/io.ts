@@ -75,6 +75,37 @@ export function isolatedEnv(state: string, _harness?: 'claude' | 'codex'): Recor
     ...(process.env.GROK_HOME ? { GROK_HOME: process.env.GROK_HOME } : {}),
     CODEX_HOME: join(state, '.codex') };
 }
+export function stripAgyEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] =>
+    entry[1] !== undefined && entry[0] !== 'AGY_CONFIG_DIR' && !entry[0].startsWith('ANTIGRAVITY_')));
+}
+export function agyEnv(state: string, configHome: string, options: { extra?: Readonly<Record<string, string | undefined>> } = {}): Record<string, string> {
+  if (!isAbsolute(configHome)) throw new Error('Antigravity config home must be an absolute run-owned directory');
+  const base = stripAgyEnv({ ...isolatedEnv(state), ...(options.extra ? stripAgyEnv(options.extra) : {}) });
+  return { ...base, AGY_CONFIG_DIR: configHome };
+}
+export function agyInstallEnv(installHome: string): Record<string, string> {
+  if (!isAbsolute(installHome)) throw new Error('Antigravity install home must be an absolute run-owned directory');
+  const { USER, LOGNAME } = process.env;
+  if (!USER || !LOGNAME) throw new Error('Real USER and LOGNAME are required');
+  return stripAgyEnv({
+    PATH: process.env.PATH ?? '',
+    HOME: installHome,
+    USER,
+    LOGNAME,
+    TMPDIR: join(installHome, 'tmp'),
+    TERM: process.env.TERM ?? 'xterm-256color',
+    XDG_CONFIG_HOME: join(installHome, '.config'),
+    XDG_CACHE_HOME: join(installHome, '.cache'),
+    GH_CONFIG_DIR: join(installHome, '.config/gh'),
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'credential.helper',
+    GIT_CONFIG_VALUE_0: '',
+  });
+}
 export async function save(path: string, value: unknown): Promise<void> {
   const json = JSON.stringify(value, null, 2);
   await writeFile(path + '.tmp', json + '\n', { mode: 0o600 });

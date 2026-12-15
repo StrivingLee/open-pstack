@@ -1,6 +1,6 @@
-import { lstat, mkdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, readlink, realpath, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
-import { grokHome } from './io.ts';
+import { grokHome, sha256 } from './io.ts';
 
 function codexAuth(): string {
   return resolve(process.env.CODEX_HOME ?? join(process.env.HOME!, '.codex'), 'auth.json');
@@ -84,9 +84,12 @@ export async function restoreSetup(snapshot: SetupSnapshot): Promise<void> {
   }
   for (const { path, bytes, mode, link } of snapshot) {
     if (link !== undefined) continue;
-    await setupFile(path);
-    if (bytes === undefined) await rm(path, { force: true });
-    else await writeFile(path, bytes, { mode });
+    const info = await setupFile(path);
+    if (bytes === undefined) {
+      if (info !== undefined) await rm(path, { force: true });
+    } else if (!info || !(await readFile(path)).equals(bytes)) {
+      await writeFile(path, bytes, { mode });
+    }
   }
   for (const { path, bytes, link, target } of snapshot) {
     if (link !== undefined) {
@@ -97,5 +100,159 @@ export async function restoreSetup(snapshot: SetupSnapshot): Promise<void> {
     if (bytes === undefined ? info !== undefined : !info || !(await readFile(path)).equals(bytes)) {
       throw new Error(`Setup restoration verification failed: ${path}`);
     }
+  }
+}
+
+const PROTECTED_INSTRUCTION_PATHS = [
+  '.claude/CLAUDE.md',
+  '.codex/AGENTS.md',
+  '.gemini/config/GEMINI.md',
+  '.gemini/config/AGENTS.md',
+] as const;
+
+type EntryKind = 'file' | 'symlink' | 'directory' | 'other';
+
+export interface ProtectedInstructionEntry {
+  path: string;
+  present: boolean;
+  kind?: EntryKind;
+  dev?: number;
+  ino?: number;
+  mode?: number;
+  link?: string;
+  realTarget?: string | null;
+  targetKind?: EntryKind;
+  targetDev?: number;
+  targetIno?: number;
+  targetMode?: number;
+  targetMtimeMs?: number;
+  targetCtimeMs?: number;
+  sha256?: string;
+}
+
+export type ProtectedInstructionSnapshot = ProtectedInstructionEntry[];
+
+function entryKind(info: Awaited<ReturnType<typeof lstat>>): EntryKind {
+  return info.isSymbolicLink() ? 'symlink' : info.isFile() ? 'file' : info.isDirectory() ? 'directory' : 'other';
+}
+
+function enoentUndefined(error: NodeJS.ErrnoException): undefined {
+  if (error.code !== 'ENOENT') throw error;
+  return undefined;
+}
+
+async function fingerprintInstruction(path: string): Promise<ProtectedInstructionEntry> {
+  const entry = await lstat(path).catch(enoentUndefined);
+  if (!entry) return { path, present: false };
+  const kind = entryKind(entry);
+  const link = entry.isSymbolicLink() ? await readlink(path) : undefined;
+  const realTarget = await realpath(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  if (realTarget === null) {
+    return { path, present: true, kind, dev: entry.dev, ino: entry.ino, mode: entry.mode, ...(link !== undefined ? { link } : {}), realTarget: null };
+  }
+  const target = await lstat(realTarget);
+  const digest = target.isFile() ? sha256(await readFile(realTarget)) : undefined;
+  return {
+    path,
+    present: true,
+    kind,
+    dev: entry.dev,
+    ino: entry.ino,
+    mode: entry.mode,
+    ...(link !== undefined ? { link } : {}),
+    realTarget,
+    targetKind: entryKind(target),
+    targetDev: target.dev,
+    targetIno: target.ino,
+    targetMode: target.mode,
+    targetMtimeMs: target.mtimeMs,
+    targetCtimeMs: target.ctimeMs,
+    ...(digest !== undefined ? { sha256: digest } : {}),
+  };
+}
+
+export async function snapshotProtectedInstructions(home = process.env.HOME): Promise<ProtectedInstructionSnapshot> {
+  if (!home || !isAbsolute(home)) throw new Error('Real HOME must be absolute');
+  return Promise.all(PROTECTED_INSTRUCTION_PATHS.map(rel => fingerprintInstruction(join(home, rel))));
+}
+
+export async function verifyProtectedInstructions(snapshot: ProtectedInstructionSnapshot): Promise<void> {
+  for (const expected of snapshot) {
+    const actual = await fingerprintInstruction(expected.path);
+    if (!Bun.deepEquals(actual, expected)) throw new Error(`Protected instruction file changed during verification: ${expected.path}`);
+  }
+}
+
+export interface AgySheetSnapshot {
+  configHome: string;
+  rulesDir: string;
+  sheetPath: string;
+  rulesExisted: boolean;
+  bytes?: Buffer;
+  mode?: number;
+}
+
+async function assertCanonicalRealDir(path: string, label: string): Promise<void> {
+  if (!isAbsolute(path)) throw new Error(`${label} must be an absolute directory: ${path}`);
+  const info = await lstat(path).catch(enoentUndefined);
+  if (!info || info.isSymbolicLink() || !info.isDirectory() || await realpath(path) !== resolve(path)) {
+    throw new Error(`${label} must be a canonical real directory: ${path}`);
+  }
+}
+
+export async function snapshotAgySheet(configHome: string): Promise<AgySheetSnapshot> {
+  await assertCanonicalRealDir(configHome, 'Antigravity config home');
+  const canonicalHome = resolve(configHome), rulesDir = join(canonicalHome, 'rules'), sheetPath = join(rulesDir, 'pstack-models.md');
+  const rulesInfo = await lstat(rulesDir).catch(enoentUndefined);
+  if (rulesInfo && (rulesInfo.isSymbolicLink() || !rulesInfo.isDirectory())) {
+    throw new Error(`Antigravity rules directory must be a real directory: ${rulesDir}`);
+  }
+  if (!rulesInfo) return { configHome: canonicalHome, rulesDir, sheetPath, rulesExisted: false };
+  const sheetInfo = await lstat(sheetPath).catch(enoentUndefined);
+  if (!sheetInfo) return { configHome: canonicalHome, rulesDir, sheetPath, rulesExisted: true };
+  if (sheetInfo.isSymbolicLink() || !sheetInfo.isFile()) throw new Error(`Antigravity sheet must be a regular file: ${sheetPath}`);
+  if (sheetInfo.nlink > 1) throw new Error(`Antigravity sheet must not be multiply linked: ${sheetPath}`);
+  return { configHome: canonicalHome, rulesDir, sheetPath, rulesExisted: true, bytes: await readFile(sheetPath), mode: sheetInfo.mode & 0o777 };
+}
+
+export async function restoreAgySheet(snapshot: AgySheetSnapshot): Promise<void> {
+  await assertCanonicalRealDir(snapshot.configHome, 'Antigravity config home');
+  const rulesInfo = await lstat(snapshot.rulesDir).catch(enoentUndefined);
+  if (rulesInfo && (rulesInfo.isSymbolicLink() || !rulesInfo.isDirectory())) {
+    throw new Error(`Antigravity rules directory must be a real directory: ${snapshot.rulesDir}`);
+  }
+  const sheetInfo = rulesInfo ? await lstat(snapshot.sheetPath).catch(enoentUndefined) : undefined;
+  if (sheetInfo && (sheetInfo.isSymbolicLink() || !sheetInfo.isFile())) {
+    throw new Error(`Antigravity sheet must be a regular file: ${snapshot.sheetPath}`);
+  }
+  if (sheetInfo && sheetInfo.nlink > 1) throw new Error(`Antigravity sheet must not be multiply linked: ${snapshot.sheetPath}`);
+  if (snapshot.bytes === undefined) {
+    if (sheetInfo !== undefined) await rm(snapshot.sheetPath, { force: true });
+    if (!snapshot.rulesExisted && rulesInfo !== undefined) await rmdir(snapshot.rulesDir);
+  } else {
+    if (!rulesInfo) await mkdir(snapshot.rulesDir, { mode: 0o700 });
+    if (!sheetInfo || !(await readFile(snapshot.sheetPath)).equals(snapshot.bytes)) {
+      await writeFile(snapshot.sheetPath, snapshot.bytes, { mode: snapshot.mode });
+    }
+    if (sheetInfo && snapshot.mode !== undefined && (sheetInfo.mode & 0o777) !== snapshot.mode) {
+      await chmod(snapshot.sheetPath, snapshot.mode);
+    }
+  }
+  const rulesAfter = await lstat(snapshot.rulesDir).catch(enoentUndefined);
+  if (!snapshot.rulesExisted) {
+    if (rulesAfter !== undefined) throw new Error(`Antigravity setup restoration verification failed: ${snapshot.rulesDir}`);
+    return;
+  }
+  if (!rulesAfter || rulesAfter.isSymbolicLink() || !rulesAfter.isDirectory()) {
+    throw new Error(`Antigravity setup restoration verification failed: ${snapshot.rulesDir}`);
+  }
+  const sheetAfter = await lstat(snapshot.sheetPath).catch(enoentUndefined);
+  if (snapshot.bytes === undefined
+    ? sheetAfter !== undefined
+    : !sheetAfter || sheetAfter.isSymbolicLink() || !sheetAfter.isFile() || sheetAfter.nlink > 1 || !(await readFile(snapshot.sheetPath)).equals(snapshot.bytes)) {
+    throw new Error(`Antigravity setup restoration verification failed: ${snapshot.sheetPath}`);
   }
 }

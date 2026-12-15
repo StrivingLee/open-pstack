@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link as hardlink, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { assertCodexAuth, linkCodexAuth, linkMuseConfig, removeCodexHome, restoreSetup, snapshotSetup } from './isolation.ts';
+import { assertCodexAuth, linkCodexAuth, linkMuseConfig, removeCodexHome, restoreAgySheet, restoreSetup, snapshotAgySheet, snapshotProtectedInstructions, snapshotSetup, verifyProtectedInstructions } from './isolation.ts';
 
 const roots: string[] = [];
 const environment = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, CODEX_HOME: process.env.CODEX_HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, GROK_HOME: process.env.GROK_HOME };
@@ -207,5 +207,158 @@ describe('setup-only snapshot and restoration', () => {
     const snapshot = await snapshotSetup();
     await mkdir(join(claude, 'CLAUDE.md'));
     await expect(restoreSetup(snapshot)).rejects.toThrow('regular file');
+  });
+
+  test('skips rewriting an unchanged shared symlink target while preserving mtime and inode', async () => {
+    const { root, claude } = await fixture();
+    const shared = join(root, 'shared-global.md');
+    await writeFile(shared, 'shared operator guidance\n');
+    const past = new Date('2021-02-03T04:05:06.000Z');
+    await utimes(shared, past, past);
+    const before = await lstat(shared);
+    await symlink(shared, join(claude, 'CLAUDE.md'));
+    await symlink(shared, join(process.env.CODEX_HOME!, 'AGENTS.md'));
+    const legacy = join(claude, 'pstack-models.md');
+    await writeFile(legacy, 'legacy sheet\n');
+    const snapshot = await snapshotSetup();
+
+    await writeFile(legacy, 'mutated legacy sheet\n');
+    await writeFile(join(claude, 'AGENTS.md'), 'created during setup\n');
+    await restoreSetup(snapshot);
+
+    const after = await lstat(shared);
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+    expect(await readFile(legacy, 'utf8')).toBe('legacy sheet\n');
+    expect(await Bun.file(join(claude, 'AGENTS.md')).exists()).toBe(false);
+  });
+});
+
+describe('protected instruction fingerprints', () => {
+  test('verifies unchanged symlinked, regular, and absent instruction files without mutating them', async () => {
+    const { root } = await fixture();
+    const shared = join(root, 'agent-guidance-global.md');
+    await writeFile(shared, 'immutable global rules\n', { mode: 0o600 });
+    const past = new Date('2022-05-06T07:08:09.000Z');
+    await utimes(shared, past, past);
+    for (const dir of ['.claude', '.codex', '.gemini/config']) await mkdir(join(root, dir), { recursive: true });
+    await symlink(shared, join(root, '.claude/CLAUDE.md'));
+    await symlink(shared, join(root, '.codex/AGENTS.md'));
+    await symlink(shared, join(root, '.gemini/config/GEMINI.md'));
+
+    const beforeShared = await lstat(shared);
+    const snapshot = await snapshotProtectedInstructions();
+    expect(snapshot).toHaveLength(4);
+    expect(snapshot[0]).toMatchObject({ present: true, kind: 'symlink', link: shared, realTarget: shared, targetKind: 'file' });
+    expect(snapshot[3]).toEqual({ path: join(root, '.gemini/config/AGENTS.md'), present: false });
+
+    await verifyProtectedInstructions(snapshot);
+    const afterShared = await lstat(shared);
+    expect(afterShared.ino).toBe(beforeShared.ino);
+    expect(afterShared.mtimeMs).toBe(beforeShared.mtimeMs);
+  });
+
+  test('detects content, mtime/chmod, link redirection, creation, and deletion without restoring', async () => {
+    const { root } = await fixture();
+    const shared = join(root, 'agent-guidance-global.md');
+    await writeFile(shared, 'immutable global rules\n', { mode: 0o600 });
+    for (const dir of ['.claude', '.codex', '.gemini/config']) await mkdir(join(root, dir), { recursive: true });
+    await symlink(shared, join(root, '.claude/CLAUDE.md'));
+    await writeFile(join(root, '.codex/AGENTS.md'), 'codex rules\n', { mode: 0o600 });
+
+    const base = await snapshotProtectedInstructions();
+
+    await writeFile(join(root, '.gemini/config/AGENTS.md'), 'unexpected creation\n');
+    await expect(verifyProtectedInstructions(base)).rejects.toThrow('Protected instruction file changed');
+    expect(await readFile(join(root, '.gemini/config/AGENTS.md'), 'utf8')).toBe('unexpected creation\n');
+    await rm(join(root, '.gemini/config/AGENTS.md'));
+    await verifyProtectedInstructions(base);
+
+    await chmod(shared, 0o644);
+    await expect(verifyProtectedInstructions(base)).rejects.toThrow('Protected instruction file changed');
+    expect((await lstat(shared)).mode & 0o777).toBe(0o644);
+
+    const afterChmod = await snapshotProtectedInstructions();
+    await Bun.sleep(15);
+    await writeFile(shared, 'immutable global rules\n', { mode: 0o644 });
+    await expect(verifyProtectedInstructions(afterChmod)).rejects.toThrow('Protected instruction file changed');
+
+    const afterRewrite = await snapshotProtectedInstructions();
+    const decoy = join(root, 'decoy.md');
+    await writeFile(decoy, 'immutable global rules\n', { mode: 0o644 });
+    await rm(join(root, '.claude/CLAUDE.md'));
+    await symlink(decoy, join(root, '.claude/CLAUDE.md'));
+    await expect(verifyProtectedInstructions(afterRewrite)).rejects.toThrow('Protected instruction file changed');
+
+    const afterRedirect = await snapshotProtectedInstructions();
+    await rm(join(root, '.codex/AGENTS.md'));
+    await expect(verifyProtectedInstructions(afterRedirect)).rejects.toThrow('Protected instruction file changed');
+  });
+});
+
+describe('run-owned Antigravity sheet snapshot and restoration', () => {
+  test('restores absent rules directory, absent sheet in existing rules directory, and existing sheet bytes', async () => {
+    const { root } = await fixture();
+    const configHome = join(root, 'install/.gemini/config'), rulesDir = join(configHome, 'rules'), sheet = join(rulesDir, 'pstack-models.md');
+    await mkdir(configHome, { recursive: true, mode: 0o700 });
+
+    const absentRules = await snapshotAgySheet(configHome);
+    expect(absentRules.rulesExisted).toBe(false);
+    await mkdir(rulesDir, { mode: 0o700 });
+    await writeFile(sheet, '---\ntrigger: always_on\n---\n\n# pstack model configuration\n');
+    await restoreAgySheet(absentRules);
+    await expect(lstat(rulesDir)).rejects.toThrow('ENOENT');
+
+    await mkdir(rulesDir, { mode: 0o700 });
+    const absentSheet = await snapshotAgySheet(configHome);
+    expect(absentSheet.rulesExisted).toBe(true);
+    await writeFile(sheet, 'created sheet\n');
+    await restoreAgySheet(absentSheet);
+    expect((await lstat(rulesDir)).isDirectory()).toBe(true);
+    await expect(lstat(sheet)).rejects.toThrow('ENOENT');
+
+    const original = Buffer.from('---\ntrigger: always_on\n---\n\n# pstack model configuration\n# defaults: 3\n');
+    await writeFile(sheet, original, { mode: 0o600 });
+    const existing = await snapshotAgySheet(configHome);
+    await writeFile(sheet, 'mutated sheet\n');
+    await restoreAgySheet(existing);
+    expect(await readFile(sheet)).toEqual(original);
+    expect((await lstat(sheet)).mode & 0o777).toBe(0o600);
+  });
+
+  test('rejects symlinks on configHome, rules, or sheet and rejects multiply linked sheets', async () => {
+    const { root } = await fixture();
+    const realHome = join(root, 'real-config'), linkHome = join(root, 'link-config'), outside = join(root, 'outside.md');
+    await mkdir(realHome, { mode: 0o700 });
+    await writeFile(outside, 'untouched\n');
+    await symlink(realHome, linkHome);
+    await expect(snapshotAgySheet(linkHome)).rejects.toThrow('canonical real directory');
+
+    await symlink(join(root, 'daily-claude'), join(realHome, 'rules'));
+    await expect(snapshotAgySheet(realHome)).rejects.toThrow('rules directory must be a real directory');
+    await rm(join(realHome, 'rules'));
+
+    await mkdir(join(realHome, 'rules'), { mode: 0o700 });
+    await symlink(outside, join(realHome, 'rules/pstack-models.md'));
+    await expect(snapshotAgySheet(realHome)).rejects.toThrow('regular file');
+    await rm(join(realHome, 'rules/pstack-models.md'));
+
+    const sheet = join(realHome, 'rules/pstack-models.md'), twin = join(root, 'hardlink.md');
+    await writeFile(sheet, 'sheet\n');
+    await hardlink(sheet, twin);
+    await expect(snapshotAgySheet(realHome)).rejects.toThrow('multiply linked');
+    await rm(twin);
+
+    const snapshot = await snapshotAgySheet(realHome);
+    await rm(sheet);
+    await symlink(outside, sheet);
+    await expect(restoreAgySheet(snapshot)).rejects.toThrow('regular file');
+    expect(await readFile(outside, 'utf8')).toBe('untouched\n');
+
+    await rm(sheet);
+    await writeFile(sheet, 'mutated\n');
+    await hardlink(sheet, twin);
+    await expect(restoreAgySheet(snapshot)).rejects.toThrow('multiply linked');
+    expect(await readFile(twin, 'utf8')).toBe('mutated\n');
   });
 });

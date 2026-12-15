@@ -2,7 +2,7 @@
 
 ## Sub-features
 
-`hook:startup`: on a new session, the installed `hooks/hooks.json` runs `hooks/run-hook.cmd session-start`, which prints `hooks/session-start-context.md`, and the harness adds that text to the session context. Select it for any change under `plugins/pstack/hooks/**`. The `clear` and `compact` sources have no case yet.
+`hook:startup`: on a new session, the installed `hooks/claude-hooks.json` (declared by the Claude and Codex plugin manifests so Grok and Antigravity CLI load no hook) runs `hooks/run-hook.cmd session-start`, which prints `hooks/session-start-context.md`, and the harness adds that text to the session context. Select it for any change under `plugins/pstack/hooks/**`. The `clear` and `compact` sources have no case yet.
 
 ## How to get to it (user POV)
 
