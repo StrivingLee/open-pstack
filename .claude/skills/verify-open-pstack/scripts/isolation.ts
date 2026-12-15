@@ -108,6 +108,7 @@ const PROTECTED_INSTRUCTION_PATHS = [
   '.codex/AGENTS.md',
   '.gemini/config/GEMINI.md',
   '.gemini/config/AGENTS.md',
+  '.gemini/config/rules/pstack-models.md',
 ] as const;
 
 type EntryKind = 'file' | 'symlink' | 'directory' | 'other';

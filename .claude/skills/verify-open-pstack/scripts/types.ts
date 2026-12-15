@@ -49,11 +49,25 @@ export interface GitHub {
   comment(pr: number, body: string): Promise<string>;
   status(sha: string, state: 'success' | 'failure', target: string, description: string): Promise<void>;
 }
+export interface SessionTool {
+  name: string;
+  id: string;
+  input: Record<string, any>;
+  parent: string | null;
+  result?: string;
+  failed: boolean;
+  startedSeq?: number;
+  completedSeq?: number;
+  settledSeq?: number;
+  startedAtMs?: number;
+  settledAtMs?: number;
+}
 export interface SessionRecord {
   harness: Harness; exitCode: number; started: number;
+  sessionId?: string;
   skills: string[];
   commands: string[];
-  tools: { name: string; id: string; input: Record<string, any>; parent: string | null; result?: string; failed: boolean }[];
+  tools: SessionTool[];
   context: string[];
   agents?: string[];
 }

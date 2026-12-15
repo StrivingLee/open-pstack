@@ -100,6 +100,7 @@ export class MacDriver implements Driver {
     private agyProbe: AgyProbe = agyLoginProbe,
   ) {}
   async cleanup(): Promise<void> {
+    let codexError: unknown;
     if (this.setup) {
       try { await restoreSetup(this.setup); this.setup = undefined; }
       catch (error) { this.restorationFailed = true; throw error; }
@@ -108,13 +109,25 @@ export class MacDriver implements Driver {
       try { await restoreAgySheet(this.agySetup); this.agySetup = undefined; }
       catch (error) { this.restorationFailed = true; throw error; }
     }
-    if (this.protectedInstructions) {
-      try { await verifyProtectedInstructions(this.protectedInstructions); this.protectedInstructions = undefined; }
-      catch (error) { this.restorationFailed = true; throw error; }
+    try {
+      while (this.codexHomes.length > 0) {
+        await removeCodexHome(this.codexHomes[0]!);
+        this.codexHomes.shift();
+      }
+    } catch (error) {
+      codexError = error;
     }
+    if (this.protectedInstructions) {
+      try {
+        await verifyProtectedInstructions(this.protectedInstructions);
+        if (!this.restorationFailed && !codexError) this.protectedInstructions = undefined;
+      } catch (error) {
+        this.restorationFailed = true;
+        throw error;
+      }
+    }
+    if (codexError) throw codexError;
     if (this.restorationFailed) throw new Error('Setup restoration failed; publication forbidden');
-    for (const home of this.codexHomes) await removeCodexHome(home);
-    this.codexHomes = [];
   }
   private candidate(home: string): Command {
     return (args, options = {}) => this.run(args, { ...options, env: isolatedEnv(home) });
@@ -236,7 +249,7 @@ export class MacDriver implements Driver {
       if (harness === 'agy') {
         await mkdir(agyConfigHome, { recursive: true, mode: 0o700 });
         await mkdir(join(geminiDir, 'antigravity-cli'), { recursive: true, mode: 0o700 });
-        this.protectedInstructions = await snapshotProtectedInstructions();
+        this.protectedInstructions ??= await snapshotProtectedInstructions();
       }
       try {
         for (const { feature, cases } of features) {
@@ -310,7 +323,7 @@ export class MacDriver implements Driver {
         }
       } finally {
         if (this.protectedInstructions) {
-          try { await verifyProtectedInstructions(this.protectedInstructions); this.protectedInstructions = undefined; }
+          try { await verifyProtectedInstructions(this.protectedInstructions); }
           catch (error) { this.restorationFailed = true; throw error; }
         }
       }

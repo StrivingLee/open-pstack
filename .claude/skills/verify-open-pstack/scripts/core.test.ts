@@ -108,7 +108,7 @@ describe('registry and ownership', () => {
     expect(requiredHarnesses(agyReceipt)).toEqual(['claude', 'codex', 'agy']);
     expect(requiredFeatures(agyReceipt, 'agy')).toEqual(['dispatch', 'setup']);
     expect(recipe('dispatch', 'agy')).toHaveLength(1);
-    expect(recipe('setup', 'agy')).toHaveLength(3);
+    expect(recipe('setup', 'agy')).toHaveLength(4);
     expect(() => recipe('project-skill', 'agy')).toThrow('missing-recipe:agy/project-skill');
     expect(() => recipe('hook:startup', 'agy')).toThrow('missing-recipe:agy/hook:startup');
   });

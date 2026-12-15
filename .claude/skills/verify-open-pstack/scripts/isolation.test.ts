@@ -248,9 +248,10 @@ describe('protected instruction fingerprints', () => {
 
     const beforeShared = await lstat(shared);
     const snapshot = await snapshotProtectedInstructions();
-    expect(snapshot).toHaveLength(4);
+    expect(snapshot).toHaveLength(5);
     expect(snapshot[0]).toMatchObject({ present: true, kind: 'symlink', link: shared, realTarget: shared, targetKind: 'file' });
     expect(snapshot[3]).toEqual({ path: join(root, '.gemini/config/AGENTS.md'), present: false });
+    expect(snapshot[4]).toEqual({ path: join(root, '.gemini/config/rules/pstack-models.md'), present: false });
 
     await verifyProtectedInstructions(snapshot);
     const afterShared = await lstat(shared);
@@ -258,24 +259,32 @@ describe('protected instruction fingerprints', () => {
     expect(afterShared.mtimeMs).toBe(beforeShared.mtimeMs);
   });
 
-  test('detects content, mtime/chmod, link redirection, creation, and deletion without restoring', async () => {
+  test('detects content, mtime/chmod, link redirection, creation, deletion, and daily agy model sheet writes without restoring', async () => {
     const { root } = await fixture();
     const shared = join(root, 'agent-guidance-global.md');
     await writeFile(shared, 'immutable global rules\n', { mode: 0o600 });
-    for (const dir of ['.claude', '.codex', '.gemini/config']) await mkdir(join(root, dir), { recursive: true });
+    for (const dir of ['.claude', '.codex', '.gemini/config/rules']) await mkdir(join(root, dir), { recursive: true });
     await symlink(shared, join(root, '.claude/CLAUDE.md'));
     await writeFile(join(root, '.codex/AGENTS.md'), 'codex rules\n', { mode: 0o600 });
+    const dailyAgySheet = join(root, '.gemini/config/rules/pstack-models.md');
+    await writeFile(dailyAgySheet, '---\ntrigger: always_on\n---\n\n# operator daily sheet\n', { mode: 0o600 });
 
     const base = await snapshotProtectedInstructions();
+    expect(base[4]).toMatchObject({ path: dailyAgySheet, present: true, kind: 'file' });
+
+    await writeFile(dailyAgySheet, 'unexpected daily agy sheet mutation\n', { mode: 0o600 });
+    await expect(verifyProtectedInstructions(base)).rejects.toThrow(`Protected instruction file changed during verification: ${dailyAgySheet}`);
+    await writeFile(dailyAgySheet, '---\ntrigger: always_on\n---\n\n# operator daily sheet\n', { mode: 0o600 });
+    const restoredDaily = await snapshotProtectedInstructions();
 
     await writeFile(join(root, '.gemini/config/AGENTS.md'), 'unexpected creation\n');
-    await expect(verifyProtectedInstructions(base)).rejects.toThrow('Protected instruction file changed');
+    await expect(verifyProtectedInstructions(restoredDaily)).rejects.toThrow('Protected instruction file changed');
     expect(await readFile(join(root, '.gemini/config/AGENTS.md'), 'utf8')).toBe('unexpected creation\n');
     await rm(join(root, '.gemini/config/AGENTS.md'));
-    await verifyProtectedInstructions(base);
+    await verifyProtectedInstructions(restoredDaily);
 
     await chmod(shared, 0o644);
-    await expect(verifyProtectedInstructions(base)).rejects.toThrow('Protected instruction file changed');
+    await expect(verifyProtectedInstructions(restoredDaily)).rejects.toThrow('Protected instruction file changed');
     expect((await lstat(shared)).mode & 0o777).toBe(0o644);
 
     const afterChmod = await snapshotProtectedInstructions();

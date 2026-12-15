@@ -1,20 +1,40 @@
+import { lstatSync, realpathSync } from 'node:fs';
 import { copyFile, lstat, open, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { agyInstallEnv, command, interruption, track, treeHash, type Command } from './io.ts';
-import type { SessionRecord } from './types.ts';
+import type { SessionRecord, SessionTool } from './types.ts';
 
 export const AGY_DEFAULT_MODEL = 'gemini-4-neon-low';
 export const AGY_PLAIN_AGENTS = ['comment-sicko', 'poteto-agent'] as const;
+export const SAFE_CONVERSATION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEPENDENCIES = ['skills/poteto-mode/scripts/node_modules'];
+const SETTLED_SUBAGENT_STATES = new Set(['SUBAGENT_STATE_COMPLETED', 'SUBAGENT_STATE_DONE']);
+const ALIVE_SUBAGENT_STATE = 'SUBAGENT_STATE_ALIVE';
+const FILE_TOOL_NAMES = new Set(['read_file', 'view_file', 'write_file', 'edit_file', 'Write', 'Edit', 'MultiEdit']);
+const FILE_PATH_KEYS = ['Path', 'AbsolutePath', 'target_file', 'file_path', 'DirectoryPath'] as const;
+const SENDER_KEYS = ['sender', 'senderConversationId', 'sender_conversation_id', 'senderId', 'from'] as const;
+const RECIPIENT_KEYS = ['recipient', 'recipientConversationId', 'recipient_conversation_id', 'recipientId', 'to'] as const;
+const TIMESTAMP_KEYS = ['created_at', 'createdAt', 'completed_at', 'completedAt', 'delivered_at', 'deliveredAt', 'timestamp'] as const;
 
 type Message = Record<string, any>;
+
+export interface CompletedAgyTool {
+  toolCallId: string;
+  name: string;
+  rawInput: Record<string, any>;
+  rawOutput?: unknown;
+}
 
 export interface AgyPermissionCall {
   toolCallId: string;
   name: string;
   rawInput: Record<string, any>;
+  locations?: readonly string[];
   kind?: string;
   title?: string;
+  sessionId?: string;
+  completedTools?: readonly CompletedAgyTool[];
 }
 
 export type AgyPermissionPredicate = (call: AgyPermissionCall) => boolean;
@@ -42,33 +62,173 @@ function validUsage(usage: unknown): boolean {
   return ['inputTokens', 'outputTokens', 'totalTokens'].some(key => typeof usage[key] === 'number' && Number.isFinite(usage[key]) && usage[key] >= 0);
 }
 
+export function canonicalOperandPath(
+  candidate: unknown,
+  options: { allowDirectory?: boolean; mustExist?: boolean; allowSymlinkLeaf?: boolean } = {},
+): string | null {
+  if (typeof candidate !== 'string' || !candidate || !isAbsolute(candidate) || candidate.includes('\0') || candidate.includes('//')) {
+    return null;
+  }
+  const hasTrailingSlash = candidate.length > 1 && candidate.endsWith('/');
+  if (hasTrailingSlash && !options.allowDirectory) return null;
+  const trimmed = hasTrailingSlash ? candidate.slice(0, -1) : candidate;
+  if (trimmed === '/') return options.allowDirectory ? '/' : null;
+  const segments = trimmed.split('/').slice(1);
+  if (segments.some(seg => !seg || seg === '.' || seg === '..')) return null;
+
+  let current = trimmed;
+  const remaining: string[] = [];
+  for (;;) {
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        if (options.mustExist && remaining.length === 0) return null;
+        const parent = dirname(current);
+        if (parent === current) return null;
+        remaining.unshift(basename(current));
+        current = parent;
+        continue;
+      }
+      return null;
+    }
+
+    if (info.isSymbolicLink()) {
+      if (remaining.length === 0 && options.allowSymlinkLeaf) {
+        const parent = dirname(current);
+        let realParent: string;
+        try { realParent = realpathSync(parent); }
+        catch { return null; }
+        if (realParent !== parent) return null;
+        return join(realParent, basename(current));
+      }
+      return null;
+    }
+
+    if (remaining.length > 0) {
+      if (!info.isDirectory()) return null;
+    } else if (options.allowDirectory) {
+      if (!info.isFile() && !info.isDirectory()) return null;
+      if (info.isFile() && info.nlink > 1) return null;
+    } else {
+      if (!info.isFile() || info.nlink > 1) return null;
+    }
+
+    let realCurrent: string;
+    try {
+      realCurrent = realpathSync(current);
+    } catch {
+      return null;
+    }
+    if (realCurrent !== current) return null;
+    return remaining.length > 0 ? join(realCurrent, ...remaining) : realCurrent;
+  }
+}
+
+export function resolveValidatedFileToolPath(call: Pick<AgyPermissionCall, 'name' | 'rawInput' | 'locations'>): string | null {
+  const candidates: unknown[] = [];
+  for (const key of FILE_PATH_KEYS) {
+    if (call.rawInput[key] !== undefined) candidates.push(call.rawInput[key]);
+  }
+  if (call.locations !== undefined) {
+    if (!call.locations.length) return null;
+    for (const loc of call.locations) candidates.push(loc);
+  }
+  if (!candidates.length) return null;
+
+  let canonical: string | null = null;
+  for (const raw of candidates) {
+    const resolved = canonicalOperandPath(raw, { allowDirectory: false });
+    if (!resolved) return null;
+    if (canonical === null) canonical = resolved;
+    else if (canonical !== resolved) return null;
+  }
+  return canonical;
+}
+
+function mergeNonConflictingInputs(
+  prior: Record<string, any> | undefined,
+  explicit: Record<string, any> | undefined,
+): Record<string, any> | null {
+  if (!prior) return explicit ? { ...explicit } : {};
+  if (!explicit) return { ...prior };
+  for (const [key, value] of Object.entries(explicit)) {
+    if (value !== undefined && prior[key] !== undefined && !Bun.deepEquals(prior[key], value)) {
+      return null;
+    }
+  }
+  return { ...prior, ...explicit };
+}
+
 export function agyPermissionAnswer(
   params: Message,
   seen: ReadonlyMap<string, { name: string; input: Record<string, any> }>,
   allow?: AgyPermissionPredicate,
+  context: { sessionId?: string; completedTools?: readonly CompletedAgyTool[] } = {},
 ): { optionId: string; denied: boolean } {
   const raw = isPlainObject(params.toolCall) ? params.toolCall : {};
   const toolCallId = typeof raw.toolCallId === 'string' ? raw.toolCallId : '';
   const prior = seen.get(toolCallId);
-  const name = typeof raw.name === 'string' && raw.name
+  const explicitName = typeof raw.name === 'string' && raw.name
     ? raw.name
     : typeof raw._meta?.name === 'string' && raw._meta.name
       ? raw._meta.name
-      : prior?.name ?? (typeof raw.title === 'string' ? raw.title : '');
-  const baseInput = isPlainObject(raw.rawInput)
-    ? raw.rawInput
-    : isPlainObject(raw.args)
-      ? raw.args
-      : prior?.input ?? {};
-  const locationPath = Array.isArray(raw.locations) && typeof raw.locations[0]?.path === 'string' ? raw.locations[0].path : undefined;
-  const rawInput = locationPath && baseInput.Path === undefined ? { Path: locationPath, ...baseInput } : baseInput;
-  const permitted = Boolean(toolCallId && name && allow?.({
-    toolCallId,
-    name,
-    rawInput,
-    kind: typeof raw.kind === 'string' ? raw.kind : undefined,
-    title: typeof raw.title === 'string' ? raw.title : undefined,
-  }));
+      : undefined;
+  const nameConflict = Boolean(explicitName && prior?.name && explicitName !== prior.name);
+  const name = explicitName ?? prior?.name ?? (typeof raw.title === 'string' ? raw.title : '');
+
+  const rawInputObj = isPlainObject(raw.rawInput) ? raw.rawInput : undefined;
+  const argsObj = isPlainObject(raw.args) ? raw.args : undefined;
+  const combinedExplicit = rawInputObj && argsObj ? mergeNonConflictingInputs(argsObj, rawInputObj) : (rawInputObj ?? argsObj);
+  const mergedInput = combinedExplicit === null ? null : mergeNonConflictingInputs(prior?.input, combinedExplicit);
+
+  let locations: string[] | undefined;
+  let locationsValid = true;
+  if (raw.locations !== undefined) {
+    if (!Array.isArray(raw.locations) || !raw.locations.length) {
+      locationsValid = false;
+    } else {
+      locations = [];
+      for (const entry of raw.locations) {
+        if (!isPlainObject(entry) || typeof entry.path !== 'string' || !entry.path) {
+          locationsValid = false;
+          break;
+        }
+        locations.push(entry.path);
+      }
+    }
+  }
+
+  let rawInput: Record<string, any> | null = mergedInput;
+  if (rawInput && locationsValid && locations && FILE_PATH_KEYS.every(key => rawInput![key] === undefined)) {
+    rawInput = { Path: locations[0], ...rawInput };
+  }
+
+  let fileToolValid = true;
+  if (rawInput && locationsValid && FILE_TOOL_NAMES.has(name)) {
+    const canonical = resolveValidatedFileToolPath({ name, rawInput, locations });
+    if (!canonical) fileToolValid = false;
+  }
+
+  const permitted = Boolean(
+    !nameConflict &&
+    locationsValid &&
+    fileToolValid &&
+    rawInput !== null &&
+    toolCallId &&
+    name &&
+    allow?.({
+      toolCallId,
+      name,
+      rawInput,
+      ...(locations !== undefined ? { locations } : {}),
+      kind: typeof raw.kind === 'string' ? raw.kind : undefined,
+      title: typeof raw.title === 'string' ? raw.title : undefined,
+      ...(context.sessionId !== undefined ? { sessionId: context.sessionId } : {}),
+      ...(context.completedTools !== undefined ? { completedTools: context.completedTools } : {}),
+    }),
+  );
   const kind = permitted ? 'allow_once' : 'reject_once';
   const options = Array.isArray(params.options) ? params.options as Message[] : [];
   const option = options.find(entry => entry?.kind === kind && typeof entry.optionId === 'string');
@@ -121,6 +281,7 @@ interface AcpConnectionOptions {
 interface AcpDriver {
   request(method: string, params: Record<string, unknown>): Promise<Message>;
   setSession(sessionId: string): void;
+  hasProviderWarning(): boolean;
 }
 
 async function withAgyAcp<T>(options: AcpConnectionOptions, drive: (acp: AcpDriver) => Promise<T>): Promise<{ exitCode: number; value: T }> {
@@ -145,47 +306,82 @@ async function withAgyAcp<T>(options: AcpConnectionOptions, drive: (acp: AcpDriv
       stderr: stderrHandle.fd,
     });
     const untrack = track(child.pid, child.exited);
+    const stdoutReader = child.stdout.getReader();
     const pending = new Map<number, { method: string; resolve: (result: Message) => void; reject: (error: Error) => void }>();
-    const seenTools = new Map<string, { name: string; input: Record<string, any> }>();
+    const seenTools = new Map<string, { name: string; input: Record<string, any>; output?: unknown; completed?: boolean }>();
+    const completedTools: CompletedAgyTool[] = [];
     let nextId = 0;
     let activeSessionId: string | undefined;
     let streamFailure: Error | undefined;
+    let providerWarning = false;
     let closedByClient = false;
+    let abnormalExit = true;
+    let readerSettled = false;
+    let reaping: Promise<void> | undefined;
     let writeChain = Promise.resolve();
 
-    const killGroup = (sig: NodeJS.Signals): void => {
-      if (child.exitCode !== null) return;
+    const signalGroup = (sig: NodeJS.Signals | 0): boolean => {
       try {
         process.kill(-child.pid, sig);
+        return true;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ESRCH') return;
+        if (code === 'ESRCH') return false;
         if (code === 'EPERM') {
-          try { child.kill(sig); } catch {}
-          return;
+          if (sig !== 0 && child.exitCode === null) {
+            try { child.kill(sig); } catch {}
+          }
+          return child.exitCode === null;
         }
         throw error;
       }
     };
+
+    const reapGroup = (immediateKill: boolean): Promise<void> => {
+      reaping ??= (async () => {
+        try { child.stdin.end(); } catch {}
+        if (immediateKill || signal.aborted) {
+          signalGroup('SIGKILL');
+        } else if (signalGroup(0) || child.exitCode === null) {
+          signalGroup('SIGTERM');
+          const deadline = Date.now() + 150;
+          while (!signal.aborted && Date.now() < deadline && (signalGroup(0) || child.exitCode === null)) {
+            await Bun.sleep(15);
+          }
+          if (signalGroup(0) || child.exitCode === null) {
+            signalGroup('SIGKILL');
+          }
+        }
+        const killDeadline = Date.now() + 100;
+        while (Date.now() < killDeadline && signalGroup(0)) {
+          await Bun.sleep(10);
+        }
+        await stdoutReader.cancel().catch(() => {});
+        await child.exited.catch(() => {});
+      })();
+      return reaping;
+    };
+
     const abortError = (): Error => signal.reason instanceof Error ? signal.reason : new Error('Interrupted');
     const failStream = (error: Error): void => {
       streamFailure ??= error;
       for (const waiter of pending.values()) waiter.reject(streamFailure);
       pending.clear();
-      killGroup('SIGTERM');
+      signalGroup('SIGTERM');
     };
     const onAbort = (): void => {
       const error = abortError();
       streamFailure ??= error;
       for (const waiter of pending.values()) waiter.reject(error);
       pending.clear();
-      killGroup('SIGKILL');
+      signalGroup('SIGKILL');
+      void stdoutReader.cancel().catch(() => {});
     };
     if (signal.aborted) onAbort();
     else signal.addEventListener('abort', onAbort, { once: true });
 
     const logEntry = (entry: Record<string, unknown>): Promise<void> => {
-      const line = JSON.stringify(entry) + '\n';
+      const line = JSON.stringify({ ts: Date.now(), ...entry }) + '\n';
       writeChain = writeChain.then(() => transcriptHandle.write(line).then(() => {}));
       return writeChain;
     };
@@ -240,12 +436,19 @@ async function withAgyAcp<T>(options: AcpConnectionOptions, drive: (acp: AcpDriv
           return;
         }
         if (typeof parsed.method === 'string' && parsed.id !== undefined && parsed.id !== null) {
-          if (typeof parsed.id !== 'string' && typeof parsed.id !== 'number') throw new Error('agy-acp-invalid-request-id');
+          if (typeof parsed.id !== 'string' && (typeof parsed.id !== 'number' || !Number.isFinite(parsed.id))) {
+            throw new Error('agy-acp-invalid-request-id');
+          }
           if (parsed.method === 'session/request_permission') {
             if (activeSessionId !== undefined && parsed.params?.sessionId !== activeSessionId) {
               throw new Error(`agy-acp-wrong-session:${String(parsed.params?.sessionId)}`);
             }
-            const { optionId } = agyPermissionAnswer(isPlainObject(parsed.params) ? parsed.params : {}, seenTools, options.allowPermission);
+            const { optionId } = agyPermissionAnswer(
+              isPlainObject(parsed.params) ? parsed.params : {},
+              seenTools,
+              options.allowPermission,
+              { sessionId: activeSessionId, completedTools },
+            );
             await send({ jsonrpc: '2.0', id: parsed.id, result: { outcome: { outcome: 'selected', optionId } } });
           } else {
             await send({ jsonrpc: '2.0', id: parsed.id, error: { code: -32601, message: 'Method not found' } });
@@ -258,18 +461,31 @@ async function withAgyAcp<T>(options: AcpConnectionOptions, drive: (acp: AcpDriv
               throw new Error(`agy-acp-wrong-session:${String(parsed.params?.sessionId)}`);
             }
             const update = parsed.params?.update;
+            if (isPlainObject(update) && update.sessionUpdate === 'agent_message_chunk') {
+              const chunk = typeof update.content?.text === 'string'
+                ? update.content.text
+                : typeof update.text === 'string'
+                  ? update.text
+                  : '';
+              if (chunk.includes('\u26a0')) providerWarning = true;
+            }
             if (isPlainObject(update) && typeof update.toolCallId === 'string') {
               const existing = seenTools.get(update.toolCallId);
               const name = typeof update.name === 'string' && update.name
                 ? update.name
                 : existing?.name ?? (typeof update.title === 'string' ? update.title : '');
               const input = isPlainObject(update.rawInput)
-                ? update.rawInput
+                ? { ...(existing?.input ?? {}), ...update.rawInput }
                 : isPlainObject(update.args)
-                  ? update.args
+                  ? { ...(existing?.input ?? {}), ...update.args }
                   : existing?.input ?? {};
+              const output = update.rawOutput !== undefined && update.rawOutput !== null ? update.rawOutput : existing?.output;
+              const isCompleted = update.status === 'completed' || existing?.completed === true;
               if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-                seenTools.set(update.toolCallId, { name, input });
+                seenTools.set(update.toolCallId, { name, input, output, completed: isCompleted });
+                if (update.status === 'completed' && !existing?.completed) {
+                  completedTools.push({ toolCallId: update.toolCallId, name, rawInput: input, rawOutput: output });
+                }
               }
             }
           }
@@ -278,7 +494,9 @@ async function withAgyAcp<T>(options: AcpConnectionOptions, drive: (acp: AcpDriv
         throw new Error('agy-acp-invalid-message');
       };
 
-      for await (const chunk of child.stdout) {
+      for (;;) {
+        const { value: chunk, done } = await stdoutReader.read();
+        if (done) break;
         try { buffer += decoder.decode(chunk, { stream: true }); }
         catch { throw new Error('agy-acp-invalid-utf8'); }
         for (let end = buffer.indexOf('\n'); end >= 0; end = buffer.indexOf('\n')) {
@@ -294,6 +512,8 @@ async function withAgyAcp<T>(options: AcpConnectionOptions, drive: (acp: AcpDriv
     })().catch((error: unknown) => {
       failStream(error instanceof Error ? error : new Error(String(error)));
     }).finally(() => {
+      readerSettled = true;
+      try { stdoutReader.releaseLock(); } catch {}
       if (!closedByClient && pending.size) {
         const error = streamFailure ?? (signal.aborted ? abortError() : new Error('agy-exited-before-response'));
         for (const waiter of pending.values()) waiter.reject(error);
@@ -301,25 +521,48 @@ async function withAgyAcp<T>(options: AcpConnectionOptions, drive: (acp: AcpDriv
       }
     });
 
+    const exitMonitor = child.exited.then(async () => {
+      for (let i = 0; i < 5 && !readerSettled; i++) await Bun.sleep(10);
+      if (!readerSettled) {
+        if (!closedByClient) {
+          const error = streamFailure ?? (signal.aborted ? abortError() : new Error('agy-exited-before-response'));
+          streamFailure ??= error;
+          for (const waiter of pending.values()) waiter.reject(error);
+          pending.clear();
+        }
+        await reapGroup(signal.aborted);
+      }
+    });
+
     try {
-      const value = await drive({ request, setSession: (sessionId) => { activeSessionId = sessionId; } });
+      const value = await drive({
+        request,
+        setSession: (sessionId) => { activeSessionId = sessionId; },
+        hasProviderWarning: () => providerWarning,
+      });
       closedByClient = true;
       child.stdin.end();
       const exitCode = await child.exited;
+      await exitMonitor;
       await reader;
       await writeChain;
       signal.throwIfAborted();
       if (streamFailure) throw streamFailure;
+      abnormalExit = exitCode !== 0;
       return { exitCode, value };
     } finally {
-      signal.removeEventListener('abort', onAbort);
-      if (child.exitCode === null) {
-        killGroup(signal.aborted ? 'SIGKILL' : 'SIGTERM');
-        await child.exited;
+      try {
+        try { child.stdin.end(); } catch {}
+        if (abnormalExit || signal.aborted || child.exitCode === null || signalGroup(0)) {
+          await reapGroup(signal.aborted);
+        }
+        await exitMonitor.catch(() => {});
+        await reader;
+        await writeChain.catch(() => {});
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+        untrack();
       }
-      await reader;
-      await writeChain.catch(() => {});
-      untrack();
     }
   } finally {
     await stderrHandle.close();
@@ -366,15 +609,16 @@ export async function agySession(options: AgySessionOptions): Promise<{ exitCode
   await writeFile(pluginsFile, JSON.stringify(JSON.parse(listedRaw), null, 2) + '\n', { mode: 0o600 });
 
   const modelId = options.model ?? (process.env.PSTACK_VERIFY_AGY_MODEL?.trim() || AGY_DEFAULT_MODEL);
-  const { exitCode, value: sessionId } = await withAgyAcp(options, async ({ request, setSession }) => {
+  const { exitCode, value: sessionId } = await withAgyAcp(options, async ({ request, setSession, hasProviderWarning }) => {
     const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
     if (init.protocolVersion !== 1) throw new Error(`agy-acp-protocol-mismatch:${String(init.protocolVersion)}`);
     const opened = await request('session/new', { cwd: options.cwd, mcpServers: [] });
     const id = opened.sessionId;
-    if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id)) throw new Error('agy-session-id-missing');
+    if (typeof id !== 'string' || !UUID_ID.test(id)) throw new Error('agy-session-id-missing');
     setSession(id);
     await request('session/set_model', { sessionId: id, modelId });
     const turn = await request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text: options.prompt }] });
+    if (hasProviderWarning()) throw new Error('agy-provider-error');
     if (turn.stopReason !== 'end_turn') throw new Error(`agy-stop-reason:${String(turn.stopReason)}`);
     if (!validUsage(turn.usage)) throw new Error('agy-missing-usage');
     return id;
@@ -384,7 +628,7 @@ export async function agySession(options: AgySessionOptions): Promise<{ exitCode
   const brainRoot = join(options.geminiDir, 'antigravity-cli/brain');
   const parentTranscriptSrc = join(brainRoot, sessionId, '.system_generated/logs/transcript.jsonl');
   const parentInfo = await lstat(parentTranscriptSrc).catch(() => undefined);
-  if (!parentInfo?.isFile()) throw new Error('agy-native-transcript-missing');
+  if (!parentInfo || parentInfo.isSymbolicLink() || !parentInfo.isFile()) throw new Error('agy-native-transcript-missing');
   const nativeTranscriptFile = `${options.prefix}.transcript.jsonl`;
   await copyFile(parentTranscriptSrc, nativeTranscriptFile);
   files.push(nativeTranscriptFile);
@@ -394,14 +638,18 @@ export async function agySession(options: AgySessionOptions): Promise<{ exitCode
   const subagentNames = (await readdir(subagentsDir).catch(() => [])).filter(name => name.endsWith('.json')).sort();
   const messageNames = (await readdir(messagesDir).catch(() => [])).filter(name => name.endsWith('.json')).sort();
 
+  const seenChildIds = new Set<string>();
   const subagents: AgySubagentBundle['subagents'] = [];
   for (const name of subagentNames) {
     const meta = JSON.parse(await readFile(join(subagentsDir, name), 'utf8')) as Message;
     const childId = typeof meta.conversationId === 'string' ? meta.conversationId : '';
     if (!childId) throw new Error('agy-subagent-id-missing');
+    if (!SAFE_CONVERSATION_ID.test(childId)) throw new Error(`agy-subagent-id-invalid:${childId}`);
+    if (seenChildIds.has(childId)) throw new Error(`agy-subagent-id-duplicate:${childId}`);
+    seenChildIds.add(childId);
     const childSrc = join(brainRoot, childId, '.system_generated/logs/transcript.jsonl');
     const childInfo = await lstat(childSrc).catch(() => undefined);
-    if (childInfo?.isFile()) {
+    if (childInfo && !childInfo.isSymbolicLink() && childInfo.isFile()) {
       const childCopy = `${options.prefix}.child-${childId}.jsonl`;
       await copyFile(childSrc, childCopy);
       files.push(childCopy);
@@ -445,16 +693,85 @@ function parseJsonLines(text: string, label: string): Message[] {
 
 function extractMessageText(message: Message): string {
   for (const key of ['message', 'Message', 'content', 'body', 'text']) {
-    if (typeof message[key] === 'string' && message[key].trim()) return message[key] as string;
+    if (typeof message[key] === 'string' && message[key].trim()) return (message[key] as string).trim();
   }
   return '';
 }
 
-function messageFromChild(message: Message, childId: string): boolean {
-  for (const key of ['sender', 'senderId', 'senderConversationId', 'from', 'sourceConversationId', 'conversationId']) {
-    if (message[key] === childId) return true;
+function extractTimestampMs(obj: unknown): number | undefined {
+  if (!isPlainObject(obj)) return undefined;
+  for (const key of TIMESTAMP_KEYS) {
+    const raw = obj[key];
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return raw < 1e12 ? raw * 1000 : raw;
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) return parsed;
+    }
   }
-  return false;
+  return undefined;
+}
+
+function unwrapUserRequest(content: string): string {
+  const match = /<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/.exec(content);
+  return (match ? match[1]! : content).trim();
+}
+
+function extractSpawnedChildId(output: unknown): string | undefined {
+  if (isPlainObject(output)) {
+    for (const key of ['conversationId', 'conversation_id', 'subagentId', 'id']) {
+      if (typeof output[key] === 'string' && SAFE_CONVERSATION_ID.test(output[key])) return output[key] as string;
+    }
+  }
+  if (typeof output === 'string' && output.trim()) {
+    try {
+      const parsed = JSON.parse(output);
+      return extractSpawnedChildId(parsed);
+    } catch {
+      const match = /\bconversationId["':=\s]+([A-Za-z0-9][A-Za-z0-9_-]{0,127})\b/.exec(output);
+      if (match) return match[1]!;
+    }
+  }
+  return undefined;
+}
+
+interface ValidatedInboxMessage {
+  sender: string;
+  text: string;
+  createdAtMs?: number;
+  afterSeq?: number;
+}
+
+function validateInboxMessages(messages: unknown[], mainSessionId: string, knownChildren: ReadonlySet<string>): ValidatedInboxMessage[] {
+  const validated: ValidatedInboxMessage[] = [];
+  for (const raw of messages) {
+    if (!isPlainObject(raw)) throw new Error('agy-subagents-malformed');
+    const senders = new Set<string>();
+    for (const key of SENDER_KEYS) {
+      if (raw[key] !== undefined) {
+        if (typeof raw[key] !== 'string' || !raw[key].trim()) throw new Error('agy-inbox-invalid-sender');
+        senders.add(raw[key].trim());
+      }
+    }
+    if (senders.size === 0) throw new Error('agy-inbox-sender-missing');
+    if (senders.size > 1) throw new Error('agy-inbox-contradictory-sender');
+    const [sender] = [...senders];
+    if (!sender || !knownChildren.has(sender)) throw new Error(`agy-inbox-unknown-sender:${String(sender)}`);
+
+    for (const key of RECIPIENT_KEYS) {
+      if (raw[key] !== undefined) {
+        if (typeof raw[key] !== 'string' || raw[key] !== mainSessionId) {
+          throw new Error(`agy-inbox-contradictory-recipient:${String(raw[key])}`);
+        }
+      }
+    }
+    const text = extractMessageText(raw);
+    if (!text) throw new Error(`agy-inbox-empty:${sender}`);
+    const afterSeq = typeof raw.afterSeq === 'number' && Number.isFinite(raw.afterSeq) ? raw.afterSeq : undefined;
+    validated.push({ sender, text, createdAtMs: extractTimestampMs(raw), afterSeq });
+  }
+  return validated;
 }
 
 function referencedTranscriptSkills(steps: Message[], promptText: string): string[] {
@@ -468,6 +785,37 @@ function referencedTranscriptSkills(steps: Message[], promptText: string): strin
     }
   }
   return found;
+}
+
+function typedRpcId(id: unknown, kind: 'request' | 'response'): string {
+  if (typeof id === 'string' && id.length > 0) return `string:${id}`;
+  if (typeof id === 'number' && Number.isFinite(id)) return `number:${String(id)}`;
+  throw new Error(`agy-acp-invalid-${kind}-id`);
+}
+
+function commandOutputIndicatesFailure(rawOut: unknown): boolean {
+  if (isPlainObject(rawOut)) {
+    if (typeof rawOut.exit_code === 'number' && rawOut.exit_code !== 0) return true;
+    if (rawOut.exit_code === undefined && typeof rawOut.output === 'string' && /^Command exited with code (?!0\b)\d+/m.test(rawOut.output)) {
+      return true;
+    }
+    return false;
+  }
+  if (typeof rawOut === 'string' && /^Command exited with code (?!0\b)\d+/m.test(rawOut)) return true;
+  return false;
+}
+
+interface TrackedParentCall {
+  name: string;
+  input: Record<string, any>;
+  status?: string;
+  terminal?: 'completed' | 'failed';
+  denied?: boolean;
+  output?: unknown;
+  startedSeq: number;
+  completedSeq?: number;
+  startedAtMs?: number;
+  completedAtMs?: number;
 }
 
 export function parseAgy(
@@ -486,87 +834,199 @@ export function parseAgy(
       throw new Error('agy-acp-malformed');
     }
   }
-  const client = entries.filter(e => e.from === 'client').map(e => e.message as Message);
-  const agent = entries.filter(e => e.from === 'agent').map(e => e.message as Message);
 
-  for (const message of agent) {
-    if (message.method === undefined && message.error !== undefined) {
-      const detail = typeof message.error?.message === 'string' ? message.error.message : JSON.stringify(message.error);
-      throw new Error(`agy-acp-error:${detail}`);
+  const inFlightClient = new Map<string, { method: string; params: Message; seq: number }>();
+  const inFlightAgent = new Map<string, { method: string; sessionId?: unknown; toolCallId: string; options: Message[]; seq: number }>();
+  const completedClient = new Map<string, { params: Message; result: Message }>();
+  const observedSessionIds: unknown[] = [];
+  const denied = new Set<string>();
+  const calls = new Map<string, TrackedParentCall>();
+  let sawProviderWarning = false;
+
+  for (const [idx, entry] of entries.entries()) {
+    const seq = (idx + 1) * 2;
+    const entryTs = typeof entry.ts === 'number' && Number.isFinite(entry.ts) ? entry.ts : undefined;
+    const msg = entry.message as Message;
+
+    if (entry.from === 'client') {
+      if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
+        const key = typedRpcId(msg.id, 'request');
+        if (inFlightClient.has(key)) throw new Error(`agy-acp-duplicate-client-id:${key}`);
+        inFlightClient.set(key, { method: msg.method, params: isPlainObject(msg.params) ? msg.params : {}, seq });
+      } else if (msg.method === undefined) {
+        const key = typedRpcId(msg.id, 'response');
+        const req = inFlightAgent.get(key);
+        if (!req) throw new Error(`agy-acp-unmatched-permission-response:${key}`);
+        inFlightAgent.delete(key);
+        if (req.method === 'session/request_permission') {
+          const selectedId = msg.error === undefined && msg.result?.outcome?.outcome === 'selected'
+            ? msg.result.outcome.optionId
+            : undefined;
+          const chosen = req.options.find(o => o?.optionId === selectedId);
+          if (!chosen || chosen.kind !== 'allow_once') {
+            const targetId = req.toolCallId || key;
+            if (req.toolCallId) {
+              const tracked = calls.get(req.toolCallId);
+              if (tracked?.terminal === 'completed') throw new Error(`agy-conflicting-tool-terminal:${req.toolCallId}`);
+              if (tracked) tracked.denied = true;
+            }
+            denied.add(targetId);
+          }
+        }
+      } else {
+        throw new Error('agy-acp-malformed');
+      }
+      continue;
     }
+
+    if (msg.method === undefined) {
+      const key = typedRpcId(msg.id, 'response');
+      if (msg.error !== undefined) {
+        const detail = typeof msg.error?.message === 'string' ? msg.error.message : JSON.stringify(msg.error);
+        throw new Error(`agy-acp-error:${detail}`);
+      }
+      const req = inFlightClient.get(key);
+      if (!req) throw new Error(`agy-acp-unexpected-response-id:${String(msg.id)}`);
+      inFlightClient.delete(key);
+      if (!isPlainObject(msg.result)) throw new Error(`agy-acp-invalid-result:${req.method}`);
+      completedClient.set(req.method, { params: req.params, result: msg.result });
+      continue;
+    }
+
+    if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
+      const key = typedRpcId(msg.id, 'request');
+      if (inFlightAgent.has(key)) throw new Error(`agy-acp-duplicate-inflight-id:${key}`);
+      if (msg.method === 'session/request_permission') {
+        observedSessionIds.push(msg.params?.sessionId);
+        const rawTool = isPlainObject(msg.params?.toolCall) ? msg.params.toolCall : {};
+        const toolCallId = typeof rawTool.toolCallId === 'string' ? rawTool.toolCallId : '';
+        const options = Array.isArray(msg.params?.options) ? msg.params.options as Message[] : [];
+        if (toolCallId) {
+          const existing = calls.get(toolCallId);
+          const name = typeof rawTool.name === 'string' && rawTool.name
+            ? rawTool.name
+            : existing?.name ?? (typeof rawTool.title === 'string' ? rawTool.title : '');
+          const input = isPlainObject(rawTool.rawInput)
+            ? { ...(existing?.input ?? {}), ...rawTool.rawInput }
+            : isPlainObject(rawTool.args)
+              ? { ...(existing?.input ?? {}), ...rawTool.args }
+              : existing?.input ?? {};
+          calls.set(toolCallId, {
+            name,
+            input,
+            status: existing?.status,
+            terminal: existing?.terminal,
+            denied: existing?.denied,
+            output: existing?.output,
+            startedSeq: existing?.startedSeq ?? seq,
+            completedSeq: existing?.completedSeq,
+            startedAtMs: existing?.startedAtMs ?? entryTs,
+            completedAtMs: existing?.completedAtMs,
+          });
+        }
+        inFlightAgent.set(key, { method: msg.method, sessionId: msg.params?.sessionId, toolCallId, options, seq });
+      } else {
+        inFlightAgent.set(key, { method: msg.method, toolCallId: '', options: [], seq });
+      }
+      continue;
+    }
+
+    if (typeof msg.method === 'string' && msg.id === undefined) {
+      if (msg.method === 'session/update') {
+        observedSessionIds.push(msg.params?.sessionId);
+        const update = msg.params?.update;
+        if (isPlainObject(update)) {
+          if (update.sessionUpdate === 'agent_message_chunk') {
+            const chunk = typeof update.content?.text === 'string'
+              ? update.content.text
+              : typeof update.text === 'string'
+                ? update.text
+                : '';
+            if (chunk.includes('\u26a0')) sawProviderWarning = true;
+          } else if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && typeof update.toolCallId === 'string') {
+            const toolId = update.toolCallId;
+            const existing = calls.get(toolId);
+            const name = typeof update.name === 'string' && update.name
+              ? update.name
+              : existing?.name ?? (update.sessionUpdate === 'tool_call' && typeof update.title === 'string' ? update.title : '');
+            const input = isPlainObject(update.rawInput)
+              ? { ...(existing?.input ?? {}), ...update.rawInput }
+              : isPlainObject(update.args)
+                ? { ...(existing?.input ?? {}), ...update.args }
+                : existing?.input ?? {};
+            const output = update.rawOutput !== undefined && update.rawOutput !== null ? update.rawOutput : existing?.output;
+            const incomingStatus = typeof update.status === 'string' ? update.status : undefined;
+
+            let terminal = existing?.terminal;
+            let status = existing?.status;
+            let completedSeq = existing?.completedSeq;
+            let completedAtMs = existing?.completedAtMs;
+
+            if (incomingStatus === 'completed') {
+              if (existing?.terminal === 'failed' || existing?.denied) {
+                throw new Error(`agy-conflicting-tool-terminal:${toolId}`);
+              }
+              terminal = 'completed';
+              status = 'completed';
+              completedSeq ??= seq;
+              completedAtMs ??= entryTs;
+            } else if (incomingStatus === 'failed') {
+              if (existing?.terminal === 'completed') {
+                throw new Error(`agy-conflicting-tool-terminal:${toolId}`);
+              }
+              terminal = 'failed';
+              status = 'failed';
+            } else if (incomingStatus !== undefined) {
+              status = terminal ?? incomingStatus;
+            }
+
+            calls.set(toolId, {
+              name,
+              input,
+              status,
+              terminal,
+              denied: existing?.denied,
+              output,
+              startedSeq: existing?.startedSeq ?? seq,
+              completedSeq,
+              startedAtMs: existing?.startedAtMs ?? entryTs,
+              completedAtMs,
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    throw new Error('agy-acp-malformed');
   }
 
-  const newReq = client.find(m => m.method === 'session/new');
-  const newRes = newReq ? agent.find(m => m.method === undefined && m.id === newReq.id) : undefined;
-  const main = newRes?.result?.sessionId;
-  if (typeof main !== 'string' || !/^[0-9a-f-]{36}$/i.test(main)) throw new Error('agy-session-id-missing');
+  const newSession = completedClient.get('session/new');
+  const main = newSession?.result?.sessionId;
+  if (typeof main !== 'string' || !UUID_ID.test(main)) throw new Error('agy-session-id-missing');
 
-  const modelReq = client.find(m => m.method === 'session/set_model');
-  const modelRes = modelReq ? agent.find(m => m.method === undefined && m.id === modelReq.id) : undefined;
-  if (!modelReq || modelReq.params?.sessionId !== main || typeof modelReq.params?.modelId !== 'string' || !modelReq.params.modelId || !isPlainObject(modelRes?.result)) {
+  const setModel = completedClient.get('session/set_model');
+  if (!setModel || setModel.params.sessionId !== main || typeof setModel.params.modelId !== 'string' || !setModel.params.modelId) {
     throw new Error('agy-model-not-set');
   }
 
-  const promptReq = client.find(m => m.method === 'session/prompt');
-  const promptRes = promptReq ? agent.find(m => m.method === undefined && m.id === promptReq.id) : undefined;
-  if (!promptReq || promptReq.params?.sessionId !== main || !isPlainObject(promptRes?.result)) {
+  const promptTurn = completedClient.get('session/prompt');
+  if (!promptTurn || promptTurn.params.sessionId !== main) {
     throw new Error('agy-prompt-response-missing');
   }
-  if (promptRes.result.stopReason !== 'end_turn') throw new Error(`agy-stop-reason:${String(promptRes.result.stopReason)}`);
+  if (promptTurn.result.stopReason !== 'end_turn') throw new Error(`agy-stop-reason:${String(promptTurn.result.stopReason)}`);
 
-  for (const message of agent) {
-    if (message.method !== 'session/update') continue;
-    if (message.params?.sessionId !== main) throw new Error(`agy-acp-wrong-session:${String(message.params?.sessionId)}`);
-    const update = message.params?.update;
-    if (isPlainObject(update) && update.sessionUpdate === 'agent_message_chunk') {
-      const chunk = typeof update.content?.text === 'string' ? update.content.text : typeof update.text === 'string' ? update.text : '';
-      if (chunk.includes('\u26a0')) throw new Error('agy-provider-error');
-    }
+  for (const sid of observedSessionIds) {
+    if (sid !== main) throw new Error(`agy-acp-wrong-session:${String(sid)}`);
   }
-  if (!validUsage(promptRes.result.usage)) throw new Error('agy-missing-usage');
+  if (sawProviderWarning) throw new Error('agy-provider-error');
+  if (!validUsage(promptTurn.result.usage)) throw new Error('agy-missing-usage');
 
-  const idKey = (id: unknown): string => `${typeof id}:${String(id)}`;
-  const asked = new Map<string, { toolCallId: string; options: Message[] }>();
-  for (const message of agent) {
-    if (message.method !== 'session/request_permission') continue;
-    if (message.params?.sessionId !== main) throw new Error(`agy-acp-wrong-session:${String(message.params?.sessionId)}`);
-    const toolCallId = typeof message.params?.toolCall?.toolCallId === 'string' ? message.params.toolCall.toolCallId : '';
-    const options = Array.isArray(message.params?.options) ? message.params.options as Message[] : [];
-    asked.set(idKey(message.id), { toolCallId, options });
+  if (inFlightAgent.size > 0) {
+    throw new Error(`agy-acp-unanswered-permission:${[...inFlightAgent.keys()][0]}`);
   }
-  const denied = new Set<string>();
-  for (const [key, req] of asked) {
-    const reply = client.find(m => m.method === undefined && idKey(m.id) === key);
-    const selectedId = reply?.result?.outcome?.outcome === 'selected' ? reply.result.outcome.optionId : undefined;
-    const chosen = req.options.find(o => o?.optionId === selectedId);
-    if (!chosen || chosen.kind !== 'allow_once') denied.add(req.toolCallId || key);
-  }
-
-  const calls = new Map<string, { name: string; input: Record<string, any>; status?: string; output?: unknown }>();
-  for (const message of agent) {
-    if (message.method !== 'session/update') continue;
-    if (message.params?.sessionId !== main) throw new Error(`agy-acp-wrong-session:${String(message.params?.sessionId)}`);
-    const update = message.params?.update;
-    if (!isPlainObject(update)) continue;
-    if (update.sessionUpdate === 'agent_message_chunk') {
-      const chunk = typeof update.content?.text === 'string' ? update.content.text : typeof update.text === 'string' ? update.text : '';
-      if (chunk.includes('\u26a0')) throw new Error('agy-provider-error');
-    } else if (update.sessionUpdate === 'tool_call' && typeof update.toolCallId === 'string') {
-      const existing = calls.get(update.toolCallId);
-      const name = typeof update.name === 'string' && update.name ? update.name : existing?.name ?? (typeof update.title === 'string' ? update.title : '');
-      const input = isPlainObject(update.rawInput) ? update.rawInput : isPlainObject(update.args) ? update.args : existing?.input ?? {};
-      const status = existing?.status === 'completed' || existing?.status === 'failed'
-        ? existing.status
-        : typeof update.status === 'string' ? update.status : existing?.status;
-      calls.set(update.toolCallId, { name, input, status, output: existing?.output });
-    } else if (update.sessionUpdate === 'tool_call_update' && typeof update.toolCallId === 'string') {
-      const existing = calls.get(update.toolCallId);
-      const name = typeof update.name === 'string' && update.name ? update.name : existing?.name ?? '';
-      const input = isPlainObject(update.rawInput) ? update.rawInput : existing?.input ?? {};
-      const status = typeof update.status === 'string' ? update.status : existing?.status;
-      const output = update.rawOutput !== undefined && update.rawOutput !== null ? update.rawOutput : existing?.output;
-      calls.set(update.toolCallId, { name, input, status, output });
-    }
+  if (inFlightClient.size > 0) {
+    throw new Error(`agy-acp-unanswered-request:${[...inFlightClient.keys()][0]}`);
   }
 
   if (denied.size > 0) {
@@ -591,21 +1051,57 @@ export function parseAgy(
     throw new Error('agy-subagents-malformed');
   }
 
+  const seenChildIds = new Set<string>();
+  for (const entry of bundle.subagents) {
+    if (!isPlainObject(entry) || !isPlainObject(entry.meta)) throw new Error('agy-subagents-malformed');
+    const childId = typeof entry.meta.conversationId === 'string' ? entry.meta.conversationId : '';
+    if (!childId) throw new Error('agy-subagent-id-missing');
+    if (!SAFE_CONVERSATION_ID.test(childId)) throw new Error(`agy-subagent-id-invalid:${childId}`);
+    if (seenChildIds.has(childId)) throw new Error(`agy-subagent-id-duplicate:${childId}`);
+    seenChildIds.add(childId);
+  }
+
   const invokeCalls = [...calls.entries()].filter(([, call]) => call.name === 'invoke_subagent');
   if (bundle.subagents.length < invokeCalls.length) throw new Error('agy-children-pending');
   if (bundle.subagents.length > invokeCalls.length) throw new Error('agy-child-unmatched');
 
+  const validatedInbox = validateInboxMessages(bundle.messages, main, seenChildIds);
+
+  const orderedParentCalls = [...calls.entries()].sort((a, b) => a[1].startedSeq - b[1].startedSeq);
+  let parentCallCursor = 0;
+  const parentStepMaxCompletedSeq = new Map<number, number>();
+  for (const [idx, step] of parentSteps.entries()) {
+    const stepIdx = typeof step.step_index === 'number' ? step.step_index : idx;
+    if (step.type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
+      let maxSeq = 0;
+      for (const rawTool of step.tool_calls as Message[]) {
+        if (!isPlainObject(rawTool) || typeof rawTool.name !== 'string') continue;
+        const matchIdx = orderedParentCalls.findIndex(([, c], i) => i >= parentCallCursor && c.name === rawTool.name);
+        if (matchIdx >= 0) {
+          const [, matchedCall] = orderedParentCalls[matchIdx]!;
+          const stepTs = extractTimestampMs(step);
+          if (stepTs !== undefined) matchedCall.startedAtMs ??= stepTs;
+          maxSeq = Math.max(maxSeq, matchedCall.completedSeq ?? matchedCall.startedSeq);
+          parentCallCursor = matchIdx + 1;
+        }
+      }
+      if (maxSeq > 0) parentStepMaxCompletedSeq.set(stepIdx, maxSeq);
+    }
+  }
+
   const usedInvokeIds = new Set<string>();
   const childReplies = new Map<string, string>();
-  const childTools: SessionRecord['tools'] = [];
+  const childSettled = new Map<string, { settledSeq: number; settledAtMs?: number }>();
+  const childTools: SessionTool[] = [];
 
   const orderedSubagents = [...bundle.subagents].sort((a, b) => Number(a.meta?.spawnStepIndex ?? 0) - Number(b.meta?.spawnStepIndex ?? 0));
   for (const entry of orderedSubagents) {
     const meta = entry.meta;
-    const childId = typeof meta?.conversationId === 'string' ? meta.conversationId : '';
-    if (!childId) throw new Error('agy-subagent-id-missing');
+    const childId = meta.conversationId as string;
     const state = typeof meta.state === 'string' ? meta.state : '';
-    if (!state || /^(?:running|working|in_progress|pending|starting|failed|error|errored|cancelled|canceled|killed)$/i.test(state)) {
+    const childInbox = validatedInbox.filter(m => m.sender === childId);
+    const settledState = SETTLED_SUBAGENT_STATES.has(state) || (state === ALIVE_SUBAGENT_STATE && childInbox.length > 0);
+    if (!settledState) {
       throw new Error(`agy-children-pending:${state || childId}`);
     }
     if (typeof entry.transcript !== 'string' || !entry.transcript.trim()) {
@@ -615,50 +1111,138 @@ export function parseAgy(
     for (const step of childSteps) {
       if (step.status !== 'DONE') throw new Error(`agy-children-pending:${childId}`);
     }
-    const opening = String(childSteps.find(s => s.type === 'USER_INPUT')?.content ?? '');
-    const typeName = meta.subagentDescriptor?.typeName;
-    const role = meta.subagentDescriptor?.role;
+    const userStep = childSteps.find(s => s.type === 'USER_INPUT');
+    const openingPrompt = typeof userStep?.content === 'string' ? unwrapUserRequest(userStep.content) : '';
+    if (!openingPrompt) throw new Error(`agy-child-opening-missing:${childId}`);
+
+    const typeName = typeof meta.subagentDescriptor?.typeName === 'string' ? meta.subagentDescriptor.typeName.trim() : '';
+    const role = typeof meta.subagentDescriptor?.role === 'string' ? meta.subagentDescriptor.role.trim() : '';
 
     const remaining = invokeCalls.filter(([id]) => !usedInvokeIds.has(id));
-    const byOutput = remaining.find(([, call]) => JSON.stringify(call.output ?? '').includes(childId));
-    const byPrompt = remaining.find(([, call]) =>
-      call.input.TypeName === typeName && typeof call.input.Prompt === 'string' && call.input.Prompt.trim().length > 0 && opening.includes(call.input.Prompt.trim()));
-    const byRole = remaining.find(([, call]) => call.input.TypeName === typeName && call.input.Role === role);
-    const matched = byOutput ?? byPrompt ?? byRole;
-    if (!matched) throw new Error(`agy-child-unmatched:${childId}`);
-    const [invokeId] = matched;
+    const byId = remaining.filter(([, call]) => extractSpawnedChildId(call.output) === childId);
+    let matched: [string, TrackedParentCall] | undefined;
+    if (byId.length > 1) throw new Error(`agy-child-ambiguous:${childId}`);
+    if (byId.length === 1) {
+      const candidate = byId[0]!;
+      if (typeName && candidate[1].input.TypeName !== typeName) throw new Error(`agy-child-descriptor-mismatch:${childId}`);
+      if (role && typeof candidate[1].input.Role === 'string' && candidate[1].input.Role && candidate[1].input.Role !== role) {
+        throw new Error(`agy-child-descriptor-mismatch:${childId}`);
+      }
+      matched = candidate;
+    } else {
+      if (!typeName || !role) throw new Error(`agy-child-descriptor-incomplete:${childId}`);
+      const byTuple = remaining.filter(([, call]) =>
+        typeof call.input.TypeName === 'string' && call.input.TypeName.trim() === typeName &&
+        typeof call.input.Role === 'string' && call.input.Role.trim() === role &&
+        typeof call.input.Prompt === 'string' && call.input.Prompt.trim().length > 0 &&
+        call.input.Prompt.trim() === openingPrompt);
+      if (byTuple.length === 0) throw new Error(`agy-child-unmatched:${childId}`);
+      if (byTuple.length > 1) throw new Error(`agy-child-ambiguous:${childId}`);
+      matched = byTuple[0]!;
+    }
+    const [invokeId, invokeCall] = matched;
     usedInvokeIds.add(invokeId);
 
     const stepByIndex = new Map<number, Message>();
-    for (const step of childSteps) {
-      if (typeof step.step_index === 'number') stepByIndex.set(step.step_index, step);
+    for (const [idx, step] of childSteps.entries()) {
+      const sIdx = typeof step.step_index === 'number' ? step.step_index : idx;
+      stepByIndex.set(sIdx, step);
     }
     const sentMessages: string[] = [];
-    for (const step of childSteps) {
+    const sendTimestamps: number[] = [];
+    for (const [idx, step] of childSteps.entries()) {
       if (step.type !== 'PLANNER_RESPONSE' || !Array.isArray(step.tool_calls)) continue;
-      const baseIndex = typeof step.step_index === 'number' ? step.step_index : -1;
+      const baseIndex = typeof step.step_index === 'number' ? step.step_index : idx;
       for (const [index, rawCall] of (step.tool_calls as Message[]).entries()) {
-        if (!isPlainObject(rawCall) || typeof rawCall.name !== 'string') continue;
+        if (!isPlainObject(rawCall) || typeof rawCall.name !== 'string' || !rawCall.name) {
+          throw new Error(`agy-child-tool-malformed:${childId}`);
+        }
         const input = normalizeStepArgs(rawCall.args);
-        const generic = baseIndex >= 0 ? stepByIndex.get(baseIndex + 1 + index) : undefined;
-        const result = generic?.type === 'GENERIC' && typeof generic.content === 'string' ? generic.content : undefined;
-        const failed = generic?.type === 'GENERIC' && typeof generic.exit_code === 'number' && generic.exit_code !== 0;
-        childTools.push({ name: rawCall.name, id: `${childId}:${baseIndex}:${index}`, input, parent: invokeId, result, failed });
-        if (rawCall.name === 'send_message' && !failed) {
+        const generic = stepByIndex.get(baseIndex + 1 + index);
+        if (!generic || generic.type !== 'GENERIC' || generic.status !== 'DONE' || typeof generic.content !== 'string') {
+          throw new Error(`agy-child-tool-incomplete:${childId}:${rawCall.name}`);
+        }
+        const failed = (typeof generic.exit_code === 'number' && generic.exit_code !== 0) ||
+          generic.is_error === true ||
+          Boolean(generic.error);
+        childTools.push({
+          name: rawCall.name,
+          id: `${childId}:${baseIndex}:${index}`,
+          input,
+          parent: invokeId,
+          result: generic.content,
+          failed,
+        });
+        if (rawCall.name === 'send_message') {
+          const recipient = input.Recipient ?? input.recipient;
+          if (typeof recipient !== 'string' || recipient !== main) {
+            throw new Error(`agy-child-wrong-recipient:${childId}`);
+          }
+          if (failed || !generic.content.trim()) {
+            throw new Error(`agy-child-send-failed:${childId}`);
+          }
           const text = extractMessageText(input);
-          if (text) sentMessages.push(text);
+          if (!text) throw new Error(`agy-child-send-empty:${childId}`);
+          sentMessages.push(text);
+          const sendTs = extractTimestampMs(generic) ?? extractTimestampMs(step);
+          if (sendTs !== undefined) sendTimestamps.push(sendTs);
         }
       }
     }
-    const inboxMessages = bundle.messages.filter(m => isPlainObject(m) && messageFromChild(m, childId)).map(extractMessageText).filter(Boolean);
-    const combinedReply = [...inboxMessages, ...sentMessages].join('\n').trim();
-    if (!combinedReply) throw new Error(`agy-child-reply-missing:${childId}`);
-    childReplies.set(invokeId, combinedReply);
+
+    if (childInbox.length === 0) throw new Error(`agy-child-reply-missing:${childId}`);
+    if (sentMessages.length === 0) throw new Error(`agy-child-send-missing:${childId}`);
+    for (const msg of childInbox) {
+      if (!sentMessages.includes(msg.text)) {
+        throw new Error(`agy-child-inbox-mismatch:${childId}`);
+      }
+    }
+    childReplies.set(invokeId, childInbox.map(m => m.text).join('\n'));
+
+    const candidateTimes = [
+      ...sendTimestamps,
+      ...childInbox.map(m => m.createdAtMs).filter((t): t is number => t !== undefined),
+    ];
+    let wakeupStepIndex: number | undefined;
+    for (const [idx, step] of parentSteps.entries()) {
+      const sIdx = typeof step.step_index === 'number' ? step.step_index : idx;
+      const content = typeof step.content === 'string' ? step.content : '';
+      if (step.sender === childId || step.senderConversationId === childId || content.includes(`sender=${childId}`) ||
+          (sIdx > 0 && step.type !== 'PLANNER_RESPONSE' && content.includes('<SYSTEM_MESSAGE>') && childInbox.some(m => content.includes(m.text)))) {
+        wakeupStepIndex = wakeupStepIndex === undefined ? sIdx : Math.max(wakeupStepIndex, sIdx);
+        const wakeupTs = extractTimestampMs(step);
+        if (wakeupTs !== undefined) candidateTimes.push(wakeupTs);
+      }
+    }
+    const settledAtMs = candidateTimes.length > 0 ? Math.max(...candidateTimes) : undefined;
+
+    let settledSeq = invokeCall.completedSeq ?? invokeCall.startedSeq;
+    for (const msg of childInbox) {
+      if (msg.afterSeq !== undefined) settledSeq = Math.max(settledSeq, msg.afterSeq + 1);
+    }
+    if (wakeupStepIndex !== undefined) {
+      for (const [stepIdx, maxCompleted] of parentStepMaxCompletedSeq) {
+        if (stepIdx < wakeupStepIndex) settledSeq = Math.max(settledSeq, maxCompleted + 1);
+      }
+    }
+    if (settledAtMs !== undefined) {
+      for (const [otherId, otherCall] of calls) {
+        if (otherId === invokeId) continue;
+        const otherStarted = otherCall.startedAtMs;
+        const otherCompleted = otherCall.completedAtMs;
+        if (otherCompleted !== undefined && otherCompleted < settledAtMs) {
+          settledSeq = Math.max(settledSeq, (otherCall.completedSeq ?? otherCall.startedSeq) + 1);
+        } else if (otherStarted !== undefined && otherStarted < settledAtMs) {
+          settledSeq = Math.max(settledSeq, otherCall.startedSeq + 1);
+        }
+      }
+    }
+    childSettled.set(invokeId, { settledSeq, settledAtMs });
   }
 
-  const parentTools: SessionRecord['tools'] = [...calls.entries()].map(([id, call]) => {
+  const parentTools: SessionTool[] = [...calls.entries()].map(([id, call]) => {
     const rawOut = call.output;
-    const exitFailed = call.name === 'run_command' && isPlainObject(rawOut) && typeof rawOut.exit_code === 'number' && rawOut.exit_code !== 0;
+    const exitFailed = call.name === 'run_command' && commandOutputIndicatesFailure(rawOut);
     const result = childReplies.get(id) ?? (rawOut === undefined
       ? undefined
       : typeof rawOut === 'string'
@@ -666,7 +1250,21 @@ export function parseAgy(
         : isPlainObject(rawOut) && typeof rawOut.output === 'string'
           ? rawOut.output
           : JSON.stringify(rawOut));
-    return { name: call.name, id, input: call.input, parent: null, result, failed: exitFailed };
+    const subSettled = childSettled.get(id);
+    const completedSeq = call.completedSeq ?? call.startedSeq;
+    return {
+      name: call.name,
+      id,
+      input: call.input,
+      parent: null,
+      result,
+      failed: exitFailed,
+      startedSeq: call.startedSeq,
+      completedSeq,
+      settledSeq: subSettled ? subSettled.settledSeq : completedSeq,
+      ...(call.startedAtMs !== undefined ? { startedAtMs: call.startedAtMs } : {}),
+      ...((subSettled?.settledAtMs ?? call.completedAtMs) !== undefined ? { settledAtMs: subSettled?.settledAtMs ?? call.completedAtMs } : {}),
+    };
   });
 
   const readSkills = parentTools
@@ -693,6 +1291,7 @@ export function parseAgy(
     harness: 'agy',
     exitCode,
     started,
+    sessionId: main,
     skills,
     commands,
     tools: [...parentTools, ...childTools],
