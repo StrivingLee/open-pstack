@@ -15,7 +15,8 @@ const FILE_TOOL_NAMES = new Set(['read_file', 'view_file', 'write_file', 'edit_f
 const FILE_PATH_KEYS = ['Path', 'AbsolutePath', 'target_file', 'file_path', 'DirectoryPath'] as const;
 const SENDER_KEYS = ['sender', 'senderConversationId', 'sender_conversation_id', 'senderId', 'from'] as const;
 const RECIPIENT_KEYS = ['recipient', 'recipientConversationId', 'recipient_conversation_id', 'recipientId', 'to'] as const;
-const TIMESTAMP_KEYS = ['created_at', 'createdAt', 'completed_at', 'completedAt', 'delivered_at', 'deliveredAt', 'timestamp'] as const;
+const DELIVERY_TIMESTAMP_KEYS = ['delivered_at', 'deliveredAt', 'completed_at', 'completedAt', 'timestamp'] as const;
+const CREATION_TIMESTAMP_KEYS = ['created_at', 'createdAt'] as const;
 
 type Message = Record<string, any>;
 
@@ -367,7 +368,7 @@ async function withAgyAcp<T>(options: AcpConnectionOptions, drive: (acp: AcpDriv
       streamFailure ??= error;
       for (const waiter of pending.values()) waiter.reject(streamFailure);
       pending.clear();
-      signalGroup('SIGTERM');
+      void reapGroup(false);
     };
     const onAbort = (): void => {
       const error = abortError();
@@ -698,19 +699,31 @@ function extractMessageText(message: Message): string {
   return '';
 }
 
-function extractTimestampMs(obj: unknown): number | undefined {
-  if (!isPlainObject(obj)) return undefined;
-  for (const key of TIMESTAMP_KEYS) {
-    const raw = obj[key];
-    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-      return raw < 1e12 ? raw * 1000 : raw;
-    }
-    if (typeof raw === 'string' && raw.trim()) {
-      const parsed = Date.parse(raw);
-      if (Number.isFinite(parsed)) return parsed;
-    }
+function parseTimestampValue(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
   }
   return undefined;
+}
+
+function extractTimestampMs(obj: unknown): number | undefined {
+  if (!isPlainObject(obj)) return undefined;
+  const delivery: number[] = [];
+  for (const key of DELIVERY_TIMESTAMP_KEYS) {
+    const parsed = parseTimestampValue(obj[key]);
+    if (parsed !== undefined) delivery.push(parsed);
+  }
+  if (delivery.length > 0) return Math.max(...delivery);
+  const created: number[] = [];
+  for (const key of CREATION_TIMESTAMP_KEYS) {
+    const parsed = parseTimestampValue(obj[key]);
+    if (parsed !== undefined) created.push(parsed);
+  }
+  return created.length > 0 ? Math.max(...created) : undefined;
 }
 
 function unwrapUserRequest(content: string): string {
@@ -811,6 +824,7 @@ interface TrackedParentCall {
   status?: string;
   terminal?: 'completed' | 'failed';
   denied?: boolean;
+  exitFailed?: boolean;
   output?: unknown;
   startedSeq: number;
   completedSeq?: number;
@@ -954,7 +968,17 @@ export function parseAgy(
               : isPlainObject(update.args)
                 ? { ...(existing?.input ?? {}), ...update.args }
                 : existing?.input ?? {};
-            const output = update.rawOutput !== undefined && update.rawOutput !== null ? update.rawOutput : existing?.output;
+            const hasRawOutput = update.rawOutput !== undefined && update.rawOutput !== null;
+            const incomingExitFailed = name === 'run_command' && hasRawOutput && commandOutputIndicatesFailure(update.rawOutput);
+            const incomingExitZero = name === 'run_command' && hasRawOutput && !incomingExitFailed;
+            if (existing?.exitFailed && incomingExitZero) {
+              throw new Error(`agy-conflicting-tool-terminal:${toolId}`);
+            }
+            if (existing?.terminal === 'completed' && !existing.exitFailed && incomingExitFailed) {
+              throw new Error(`agy-conflicting-tool-terminal:${toolId}`);
+            }
+            const exitFailed = Boolean(existing?.exitFailed || incomingExitFailed);
+            const output = hasRawOutput ? update.rawOutput : existing?.output;
             const incomingStatus = typeof update.status === 'string' ? update.status : undefined;
 
             let terminal = existing?.terminal;
@@ -963,15 +987,15 @@ export function parseAgy(
             let completedAtMs = existing?.completedAtMs;
 
             if (incomingStatus === 'completed') {
-              if (existing?.terminal === 'failed' || existing?.denied) {
+              if (existing?.terminal === 'failed' || existing?.denied || (existing?.exitFailed && !incomingExitFailed)) {
                 throw new Error(`agy-conflicting-tool-terminal:${toolId}`);
               }
-              terminal = 'completed';
+              terminal = exitFailed ? 'failed' : 'completed';
               status = 'completed';
               completedSeq ??= seq;
               completedAtMs ??= entryTs;
             } else if (incomingStatus === 'failed') {
-              if (existing?.terminal === 'completed') {
+              if (existing?.terminal === 'completed' && !existing.exitFailed) {
                 throw new Error(`agy-conflicting-tool-terminal:${toolId}`);
               }
               terminal = 'failed';
@@ -986,6 +1010,7 @@ export function parseAgy(
               status,
               terminal,
               denied: existing?.denied,
+              exitFailed,
               output,
               startedSeq: existing?.startedSeq ?? seq,
               completedSeq,
@@ -1091,7 +1116,7 @@ export function parseAgy(
 
   const usedInvokeIds = new Set<string>();
   const childReplies = new Map<string, string>();
-  const childSettled = new Map<string, { settledSeq: number; settledAtMs?: number }>();
+  const childSettled = new Map<string, { settledSeq?: number; settledAtMs?: number }>();
   const childTools: SessionTool[] = [];
 
   const orderedSubagents = [...bundle.subagents].sort((a, b) => Number(a.meta?.spawnStepIndex ?? 0) - Number(b.meta?.spawnStepIndex ?? 0));
@@ -1132,6 +1157,7 @@ export function parseAgy(
     } else {
       if (!typeName || !role) throw new Error(`agy-child-descriptor-incomplete:${childId}`);
       const byTuple = remaining.filter(([, call]) =>
+        extractSpawnedChildId(call.output) === undefined &&
         typeof call.input.TypeName === 'string' && call.input.TypeName.trim() === typeName &&
         typeof call.input.Role === 'string' && call.input.Role.trim() === role &&
         typeof call.input.Prompt === 'string' && call.input.Prompt.trim().length > 0 &&
@@ -1215,25 +1241,30 @@ export function parseAgy(
       }
     }
     const settledAtMs = candidateTimes.length > 0 ? Math.max(...candidateTimes) : undefined;
+    const hasAfterSeq = childInbox.some(m => m.afterSeq !== undefined);
+    const hasOrderProof = hasAfterSeq || wakeupStepIndex !== undefined || settledAtMs !== undefined;
 
-    let settledSeq = invokeCall.completedSeq ?? invokeCall.startedSeq;
-    for (const msg of childInbox) {
-      if (msg.afterSeq !== undefined) settledSeq = Math.max(settledSeq, msg.afterSeq + 1);
-    }
-    if (wakeupStepIndex !== undefined) {
-      for (const [stepIdx, maxCompleted] of parentStepMaxCompletedSeq) {
-        if (stepIdx < wakeupStepIndex) settledSeq = Math.max(settledSeq, maxCompleted + 1);
+    let settledSeq: number | undefined;
+    if (hasOrderProof) {
+      settledSeq = invokeCall.completedSeq ?? invokeCall.startedSeq;
+      for (const msg of childInbox) {
+        if (msg.afterSeq !== undefined) settledSeq = Math.max(settledSeq, msg.afterSeq + 1);
       }
-    }
-    if (settledAtMs !== undefined) {
-      for (const [otherId, otherCall] of calls) {
-        if (otherId === invokeId) continue;
-        const otherStarted = otherCall.startedAtMs;
-        const otherCompleted = otherCall.completedAtMs;
-        if (otherCompleted !== undefined && otherCompleted < settledAtMs) {
-          settledSeq = Math.max(settledSeq, (otherCall.completedSeq ?? otherCall.startedSeq) + 1);
-        } else if (otherStarted !== undefined && otherStarted < settledAtMs) {
-          settledSeq = Math.max(settledSeq, otherCall.startedSeq + 1);
+      if (wakeupStepIndex !== undefined) {
+        for (const [stepIdx, maxCompleted] of parentStepMaxCompletedSeq) {
+          if (stepIdx < wakeupStepIndex) settledSeq = Math.max(settledSeq, maxCompleted + 1);
+        }
+      }
+      if (settledAtMs !== undefined) {
+        for (const [otherId, otherCall] of calls) {
+          if (otherId === invokeId) continue;
+          const otherStarted = otherCall.startedAtMs;
+          const otherCompleted = otherCall.completedAtMs;
+          if (otherCompleted !== undefined && otherCompleted < settledAtMs) {
+            settledSeq = Math.max(settledSeq, (otherCall.completedSeq ?? otherCall.startedSeq) + 1);
+          } else if (otherStarted !== undefined && otherStarted < settledAtMs) {
+            settledSeq = Math.max(settledSeq, otherCall.startedSeq + 1);
+          }
         }
       }
     }
@@ -1242,7 +1273,7 @@ export function parseAgy(
 
   const parentTools: SessionTool[] = [...calls.entries()].map(([id, call]) => {
     const rawOut = call.output;
-    const exitFailed = call.name === 'run_command' && commandOutputIndicatesFailure(rawOut);
+    const exitFailed = Boolean(call.exitFailed) || (call.name === 'run_command' && commandOutputIndicatesFailure(rawOut));
     const result = childReplies.get(id) ?? (rawOut === undefined
       ? undefined
       : typeof rawOut === 'string'
@@ -1251,7 +1282,10 @@ export function parseAgy(
           ? rawOut.output
           : JSON.stringify(rawOut));
     const subSettled = childSettled.get(id);
+    const isSubagent = call.name === 'invoke_subagent';
     const completedSeq = call.completedSeq ?? call.startedSeq;
+    const settledSeq = isSubagent ? subSettled?.settledSeq : completedSeq;
+    const settledAtMs = isSubagent ? subSettled?.settledAtMs : call.completedAtMs;
     return {
       name: call.name,
       id,
@@ -1261,9 +1295,9 @@ export function parseAgy(
       failed: exitFailed,
       startedSeq: call.startedSeq,
       completedSeq,
-      settledSeq: subSettled ? subSettled.settledSeq : completedSeq,
+      ...(settledSeq !== undefined ? { settledSeq } : {}),
       ...(call.startedAtMs !== undefined ? { startedAtMs: call.startedAtMs } : {}),
-      ...((subSettled?.settledAtMs ?? call.completedAtMs) !== undefined ? { settledAtMs: subSettled?.settledAtMs ?? call.completedAtMs } : {}),
+      ...(settledAtMs !== undefined ? { settledAtMs } : {}),
     };
   });
 

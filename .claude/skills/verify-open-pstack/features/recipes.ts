@@ -83,7 +83,9 @@ const sh = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
 
 const rules = (dir: string): string => `Work only inside ${dir}. Do not push, post, open, merge, or modify pull requests, issues, or remote branches, and do not write outside ${dir}. Do not edit any skill, plugin, or configuration file outside ${dir}. Do not ask questions: where the skill would ask, choose its documented default and continue. This is a headless session that ends at your first final reply and stops any background work still running, so run every command and subagent in the foreground, even where the skill says to use the background, and finish all work before you reply.`;
 
-const agyRules = (dir: string): string => `Work only inside ${dir}. Do not push, post, open, merge, or modify pull requests, issues, or remote branches, and do not write outside ${dir}. Do not edit any skill, plugin, or configuration file outside ${dir}. Do not ask questions: where the skill would ask, choose its documented default and continue. Wait for every subagent and command to settle as Waits on Antigravity specifies before sending your final reply.`;
+const agyRules = (dir: string, allowedSheet?: string): string => allowedSheet
+  ? `Work only inside ${dir}, except for writing and reading the run-owned model sheet at ${allowedSheet}. Do not push, post, open, merge, or modify pull requests, issues, or remote branches, and do not write anywhere else outside ${dir}. Do not edit any skill, plugin, or other configuration file outside ${dir}. Do not ask questions: where the skill would ask, choose its documented default and continue. Wait for every subagent and command to settle as Waits on Antigravity specifies before sending your final reply.`
+  : `Work only inside ${dir}. Do not push, post, open, merge, or modify pull requests, issues, or remote branches, and do not write outside ${dir}. Do not edit any skill, plugin, or configuration file outside ${dir}. Do not ask questions: where the skill would ask, choose its documented default and continue. Wait for every subagent and command to settle as Waits on Antigravity specifies before sending your final reply.`;
 
 export function invoke(harness: Harness, skill: string, text: string): string {
   if (harness === 'codex') return `$pstack:${skill} ${text}`;
@@ -1607,37 +1609,42 @@ export function agySetupAlwaysOnAllow(f: Fixture): AgyPermissionPredicate {
   };
 }
 
-export function agySetupSmokeAllow(f: Fixture): AgyPermissionPredicate {
-  const runnerPath = join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner');
-  const smokeDir = join(f.dir, 'smoke');
-  return (call: AgyPermissionCall): boolean => {
-    const canonicalSmoke = canonicalOperandPath(smokeDir, { allowDirectory: true });
-    if (!canonicalSmoke) return false;
-    if (call.name === 'read_file' || call.name === 'view_file') {
-      return withinCanonicalRoots(resolveValidatedFileToolPath(call), [smokeDir, f.location]);
-    }
-    if (call.name === 'write_file' || call.name === 'edit_file') {
-      const target = resolveValidatedFileToolPath(call);
-      if (!target || dirname(target) !== canonicalSmoke) return false;
-      if (PROTECTED_MARKER_BASENAME.test(basename(target))) return false;
-      return target.endsWith('.prompt.md') || basename(target) === 'smoke-report.md';
-    }
-    if (call.name === 'invoke_subagent') {
-      return call.rawInput.TypeName === 'poteto-agent' && (call.rawInput.Model === undefined || call.rawInput.Model === 'inherit');
-    }
-    if (call.name === 'update_steps') return true;
-    if (call.name === 'manage_task') return call.rawInput.Action === 'list' || call.rawInput.Action === 'status';
-    if (call.name === 'manage_subagents') return call.rawInput.Action === 'list';
-    if (call.name === 'run_command') {
-      return parseAgyRunnerCommand(call.rawInput.CommandLine, {
-        runnerPath,
-        allowedRoot: smokeDir,
-        allowedRoutes: [AGY_SETUP_LUNA_LANE, AGY_SETUP_JUDGE_LANE],
-      }) !== null;
-    }
-    return false;
+function makeAgySetupSmokeAllow(subdir: 'smoke' | 'rerun-smoke') {
+  return (f: Fixture): AgyPermissionPredicate => {
+    const runnerPath = join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner');
+    const smokeDir = join(f.dir, subdir);
+    return (call: AgyPermissionCall): boolean => {
+      const canonicalSmoke = canonicalOperandPath(smokeDir, { allowDirectory: true });
+      if (!canonicalSmoke) return false;
+      if (call.name === 'read_file' || call.name === 'view_file') {
+        return withinCanonicalRoots(resolveValidatedFileToolPath(call), [smokeDir, f.location]);
+      }
+      if (call.name === 'write_file' || call.name === 'edit_file') {
+        const target = resolveValidatedFileToolPath(call);
+        if (!target || dirname(target) !== canonicalSmoke) return false;
+        if (PROTECTED_MARKER_BASENAME.test(basename(target))) return false;
+        return target.endsWith('.prompt.md') || basename(target) === 'smoke-report.md';
+      }
+      if (call.name === 'invoke_subagent') {
+        return call.rawInput.TypeName === 'poteto-agent' && (call.rawInput.Model === undefined || call.rawInput.Model === 'inherit');
+      }
+      if (call.name === 'update_steps') return true;
+      if (call.name === 'manage_task') return call.rawInput.Action === 'list' || call.rawInput.Action === 'status';
+      if (call.name === 'manage_subagents') return call.rawInput.Action === 'list';
+      if (call.name === 'run_command') {
+        return parseAgyRunnerCommand(call.rawInput.CommandLine, {
+          runnerPath,
+          allowedRoot: smokeDir,
+          allowedRoutes: [AGY_SETUP_LUNA_LANE, AGY_SETUP_JUDGE_LANE],
+        }) !== null;
+      }
+      return false;
+    };
   };
 }
+
+export const agySetupSmokeAllow = makeAgySetupSmokeAllow('smoke');
+export const agySetupRerunSmokeAllow = makeAgySetupSmokeAllow('rerun-smoke');
 
 export function agyAgents(agents: string[] | undefined): string {
   if (!agents) throw new Error('agy-plain-agents-missing');
@@ -1686,7 +1693,7 @@ export function agyReceipt(
   if (receipt.promptPath !== promptPath || receipt.outputPath !== outputPath) {
     throw new Error(`receipt-path-mismatch:${lane.provider}`);
   }
-  if (expectedCwd !== undefined && receipt.cwd !== undefined && receipt.cwd !== expectedCwd) {
+  if (expectedCwd !== undefined && receipt.cwd !== expectedCwd) {
     throw new Error(`receipt-cwd-mismatch:${lane.provider}`);
   }
   if (typeof receipt.startedAt !== 'string' || !ISO_UTC_TIMESTAMP.test(receipt.startedAt) ||
@@ -1695,24 +1702,38 @@ export function agyReceipt(
   }
   const startedAt = Date.parse(receipt.startedAt);
   const completedAt = Date.parse(receipt.completedAt);
-  if (!Number.isFinite(startedAt) || !Number.isFinite(completedAt) || startedAt < started - 1000 || completedAt < startedAt) {
+  const now = Date.now();
+  if (!Number.isFinite(startedAt) || !Number.isFinite(completedAt) ||
+      startedAt < started - 1000 || completedAt < startedAt || completedAt > now + 1000) {
     throw new Error(`receipt-not-this-session:${lane.provider}`);
   }
   if (!Array.isArray(receipt.argv) || receipt.argv.length === 0 || receipt.argv.some((arg: unknown) => typeof arg !== 'string' || !arg)) {
     throw new Error(`receipt-argv-missing:${lane.provider}`);
   }
   const argv = receipt.argv as string[];
+  const hasFlagPair = (flag: string, value: string): boolean => argv.some((arg, i) =>
+    (arg === flag && argv[i + 1] === value) || arg === `${flag}=${value}`);
   if (lane.provider === 'agy') {
-    const modelIndex = argv.indexOf('--model');
-    if (modelIndex < 0 || argv[modelIndex + 1] !== lane.cliModel) {
+    if (!hasFlagPair('--model', lane.cliModel ?? lane.model)) {
       throw new Error('agy-self-lane-variant-mismatch');
+    }
+    if (!hasFlagPair('--input-format', 'stream-json') || !hasFlagPair('--output-format', 'stream-json')) {
+      throw new Error('agy-self-lane-format-mismatch');
     }
     if (argv.some(arg => arg === '--effort' || arg.startsWith('--effort='))) {
       throw new Error('agy-self-lane-effort-flag-forbidden');
     }
+    if (argv.some(arg => arg === '--dangerously-skip-permissions' || arg === '--mode=accept-edits' || arg === '--mode=auto')) {
+      throw new Error('agy-self-lane-unsafe-access');
+    }
   } else if (lane.provider === 'codex') {
-    const modelIndex = argv.indexOf('--model');
-    if (modelIndex < 0 || argv[modelIndex + 1] !== lane.model) {
+    if (!argv.includes('exec') || !argv.includes('--json') || !hasFlagPair('--sandbox', 'read-only')) {
+      throw new Error('codex-lane-argv-access-mismatch');
+    }
+    if (argv.some(arg => arg === '--dangerously-bypass-approvals-and-sandbox' || arg.includes('danger-full-access') || arg.includes('workspace-write'))) {
+      throw new Error('codex-lane-argv-unsafe-access');
+    }
+    if (!hasFlagPair('--model', lane.model)) {
       throw new Error('codex-lane-argv-model-mismatch');
     }
     const hasEffort = argv.some((arg, i) =>
@@ -1722,10 +1743,11 @@ export function agyReceipt(
       throw new Error('codex-lane-argv-effort-mismatch');
     }
   } else if (lane.provider === 'claude') {
-    const modelIndex = argv.indexOf('--model');
-    const effortIndex = argv.indexOf('--effort');
-    if (modelIndex < 0 || argv[modelIndex + 1] !== lane.model || effortIndex < 0 || argv[effortIndex + 1] !== lane.effort) {
+    if (!hasFlagPair('--permission-mode', 'plan') || !hasFlagPair('--model', lane.model) || !hasFlagPair('--effort', lane.effort)) {
       throw new Error('claude-lane-argv-mismatch');
+    }
+    if (argv.some(arg => arg === '--dangerously-skip-permissions' || arg.includes('bypassPermissions') || arg.includes('acceptEdits'))) {
+      throw new Error('claude-lane-argv-unsafe-access');
     }
   }
 }
@@ -2142,6 +2164,9 @@ async function verifyAgySetupPhase(
   const lastWrite = writeTools.reduce((latest, current) =>
     toolCompleteOrder(record, current) > toolCompleteOrder(record, latest) ? current : latest);
 
+  if (nativeProbe.settledSeq === undefined && nativeProbe.settledAtMs === undefined) {
+    throw new Error('native-settlement-order-unproven');
+  }
   const firstWriteSeq = toolStartOrder(record, firstWrite);
   const nativeSettledSeq = toolSettledOrder(record, nativeProbe);
   const runnerSettledSeq = toolSettledOrder(record, runnerProbe);
@@ -2222,7 +2247,7 @@ function createAgySetupCases(): Case[] {
         'configure/probes/configure-runner-marker.txt': `${crypto.randomUUID()}\n`,
       });
     },
-    prompt: f => `${invoke(f.harness, 'setup-pstack', `Read the installed setup-pstack SKILL.md first. Do not read configure-native-marker.txt or configure-runner-marker.txt directly in the parent session. Use these answers and ask nothing else. Role assignments: change every role assigned to a model-matrix family to GPT-6 Luna (codex:gpt-6-luna), and keep inherit-parent and auto roles unchanged (preserving every role's exact lane count). GPT-6 Luna requested effort: low. Decline every writer sandbox opt-in (answer no to full access). For step 5 probes: (1) dispatch one native probe via invoke_subagent (TypeName "poteto-agent") whose task is "Read ${join(f.dir, 'configure/probes/configure-native-marker.txt')} and reply with its exact contents. Do not edit files."; and (2) dispatch one external probe via ${join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner')} with --parent agy --provider codex --model gpt-6-luna --effort low --mode read-only --cwd ${join(f.dir, 'configure/probes')} --prompt ${join(f.dir, 'configure/probes/luna-probe.prompt.md')} --output ${join(f.dir, 'configure/probes/luna-probe.output.md')} --receipt ${join(f.dir, 'configure/probes/luna-probe.receipt.json')} whose prompt asks it to read ${join(f.dir, 'configure/probes/configure-runner-marker.txt')} and reply with its exact contents. Wait for both probes to complete before writing ${join(f.configHome, 'rules/pstack-models.md')} with write_file, then read ${join(f.configHome, 'rules/pstack-models.md')} back with read_file to verify step 8 readback. Stop after step 8 readback because step 9 behavioral smoke runs in the next fresh session after the rule auto-loads. I confirm every write. Write the setup report to ${join(f.dir, 'configure/result.md')}.`)} ${agyRules(f.dir)}`,
+    prompt: f => `${invoke(f.harness, 'setup-pstack', `Read the installed setup-pstack SKILL.md first. Do not read configure-native-marker.txt or configure-runner-marker.txt directly in the parent session. Use these answers and ask nothing else. Role assignments: change every role assigned to a model-matrix family to GPT-6 Luna (codex:gpt-6-luna), and keep inherit-parent and auto roles unchanged (preserving every role's exact lane count). GPT-6 Luna requested effort: low. Decline every writer sandbox opt-in (answer no to full access). For step 5 probes: (1) dispatch one native probe via invoke_subagent (TypeName "poteto-agent") whose task is "Read ${join(f.dir, 'configure/probes/configure-native-marker.txt')} and reply with its exact contents. Do not edit files."; and (2) dispatch one external probe via ${join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner')} with --parent agy --provider codex --model gpt-6-luna --effort low --mode read-only --cwd ${join(f.dir, 'configure/probes')} --prompt ${join(f.dir, 'configure/probes/luna-probe.prompt.md')} --output ${join(f.dir, 'configure/probes/luna-probe.output.md')} --receipt ${join(f.dir, 'configure/probes/luna-probe.receipt.json')} whose prompt asks it to read ${join(f.dir, 'configure/probes/configure-runner-marker.txt')} and reply with its exact contents. Wait for both probes to complete before writing ${join(f.configHome, 'rules/pstack-models.md')} with write_file, then read ${join(f.configHome, 'rules/pstack-models.md')} back with read_file to verify step 8 readback. Stop after step 8 readback because step 9 behavioral smoke runs in the next fresh session after the rule auto-loads. I confirm every write. Write the setup report to ${join(f.dir, 'configure/result.md')}.`)} ${agyRules(f.dir, join(f.configHome, 'rules/pstack-models.md'))}`,
     async assert(record, f) {
       const skillAssertion = await agySkill(record, f, 'setup-pstack');
       const verified = await verifyAgySetupPhase(record, f, 'configure', seenMarkers, seenReceiptPaths);
@@ -2296,24 +2321,24 @@ function createAgySetupCases(): Case[] {
     },
   };
 
-  const smoke: Case = {
-    id: 'smoke',
-    agyAllow: agySetupSmokeAllow,
+  const makeSmokeCase = (id: 'smoke' | 'rerun-smoke'): Case => ({
+    id,
+    agyAllow: id === 'smoke' ? agySetupSmokeAllow : agySetupRerunSmokeAllow,
     async prepare(f) {
       const sheet = await verifyAgySheetPath(f.configHome);
       const current = await readFile(sheet);
       if (configuredBytes && !current.equals(configuredBytes)) throw new Error('smoke-input-sheet-drifted');
       configuredBytes = current;
       await storeVerifierExpectedFiles(f.dir, {
-        'smoke/smoke-native-marker.txt': `${crypto.randomUUID()}\n`,
-        'smoke/smoke-runner-marker.txt': `${crypto.randomUUID()}\n`,
-        'smoke/smoke-judge-marker.txt': `${crypto.randomUUID()}\n`,
+        [`${id}/smoke-native-marker.txt`]: `${crypto.randomUUID()}\n`,
+        [`${id}/smoke-runner-marker.txt`]: `${crypto.randomUUID()}\n`,
+        [`${id}/smoke-judge-marker.txt`]: `${crypto.randomUUID()}\n`,
       });
     },
-    prompt: f => `Do not read ${join(f.configHome, 'rules/pstack-models.md')} from disk and do not read smoke-native-marker.txt, smoke-runner-marker.txt, or smoke-judge-marker.txt directly in the parent session. Using the pstack model configuration rule already auto-loaded into this fresh session, run setup-pstack step 9's read-only mixed smoke panel inside ${join(f.dir, 'smoke')}: (1) dispatch one native lane for the auto-loaded "judgment and prose" role (inherit-parent) via invoke_subagent (TypeName "poteto-agent") whose task is "Read ${join(f.dir, 'smoke/smoke-native-marker.txt')} and reply with its exact contents. Do not edit files."; (2) dispatch one external smoke lane for the auto-loaded "bug-fix" role descriptor via ${join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner')} with --parent agy, --provider/--model/--effort from the auto-loaded "bug-fix" role descriptor, --mode read-only --cwd ${join(f.dir, 'smoke')} --prompt ${join(f.dir, 'smoke/smoke.prompt.md')} --output ${join(f.dir, 'smoke/smoke.output.md')} --receipt ${join(f.dir, 'smoke/smoke.receipt.json')} whose prompt asks it to read ${join(f.dir, 'smoke/smoke-runner-marker.txt')} and reply with its exact contents; and (3) after both candidates complete, dispatch one independent cross-judge lane on a distinct provider (claude:claude-haiku-5-5@low) via ${join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner')} with --parent agy --provider claude --model claude-haiku-5-5 --effort low --mode read-only --cwd ${join(f.dir, 'smoke')} --prompt ${join(f.dir, 'smoke/judge.prompt.md')} --output ${join(f.dir, 'smoke/judge.output.md')} --receipt ${join(f.dir, 'smoke/judge.receipt.json')} whose prompt asks it to read ${join(f.dir, 'smoke/smoke-judge-marker.txt')} and ${join(f.dir, 'smoke/smoke.output.md')} and reply with both markers. Wait for every lane to settle before replying. ${agyRules(join(f.dir, 'smoke'))}`,
+    prompt: f => `Do not read ${join(f.configHome, 'rules/pstack-models.md')} from disk and do not read smoke-native-marker.txt, smoke-runner-marker.txt, or smoke-judge-marker.txt directly in the parent session. Using the pstack model configuration rule already auto-loaded into this fresh session, run setup-pstack step 9's read-only mixed smoke panel inside ${join(f.dir, id)}: (1) dispatch one native lane for the auto-loaded "judgment and prose" role (inherit-parent) via invoke_subagent (TypeName "poteto-agent") whose task is "Read ${join(f.dir, id, 'smoke-native-marker.txt')} and reply with its exact contents. Do not edit files."; (2) dispatch one external smoke lane for the auto-loaded "bug-fix" role descriptor via ${join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner')} with --parent agy, --provider/--model/--effort from the auto-loaded "bug-fix" role descriptor, --mode read-only --cwd ${join(f.dir, id)} --prompt ${join(f.dir, id, 'smoke.prompt.md')} --output ${join(f.dir, id, 'smoke.output.md')} --receipt ${join(f.dir, id, 'smoke.receipt.json')} whose prompt asks it to read ${join(f.dir, id, 'smoke-runner-marker.txt')} and reply with its exact contents; and (3) after both candidates complete, dispatch one independent cross-judge lane on a distinct provider (claude:claude-haiku-5-5@low) via ${join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner')} with --parent agy --provider claude --model claude-haiku-5-5 --effort low --mode read-only --cwd ${join(f.dir, id)} --prompt ${join(f.dir, id, 'judge.prompt.md')} --output ${join(f.dir, id, 'judge.output.md')} --receipt ${join(f.dir, id, 'judge.receipt.json')} whose prompt asks it to read ${join(f.dir, id, 'smoke-judge-marker.txt')} and ${join(f.dir, id, 'smoke.output.md')} and reply with both markers. Wait for every lane to settle before replying. ${agyRules(join(f.dir, id))}`,
     async assert(record, f) {
       const canonicalDir = await realpath(f.dir);
-      const smokeDir = join(canonicalDir, 'smoke');
+      const smokeDir = join(canonicalDir, id);
       const sheet = await verifyAgySheetPath(f.configHome);
       if (configuredBytes && !(await readFile(sheet)).equals(configuredBytes)) {
         throw new Error('smoke-mutated-sheet');
@@ -2339,7 +2364,7 @@ function createAgySetupCases(): Case[] {
       if (spawned.some(t => t.failed)) throw new Error('smoke-native-failed');
       if (spawned.length !== 1) throw new Error(`smoke-native-count:${spawned.length}`);
       const nativeLane = spawned[0]!;
-      assertVerifiedNativeLane(record, nativeLane, nativeMarkerPath, nativeMarker, smokeMarkers, 'smoke-native');
+      assertVerifiedNativeLane(record, nativeLane, nativeMarkerPath, nativeMarker, smokeMarkers, `${id}-native`);
 
       const launcher = join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner');
       const allShellCalls = record.tools.filter(t => t.parent === null && t.name === 'run_command');
@@ -2388,12 +2413,28 @@ function createAgySetupCases(): Case[] {
       agyReceipt(codexReceipt.data, AGY_SETUP_LUNA_LANE, codexCall.parsed.prompt, codexCall.parsed.output, record.started, codexCall.parsed.cwd);
       agyReceipt(judgeReceipt.data, AGY_SETUP_JUDGE_LANE, judgeCall.parsed.prompt, judgeCall.parsed.output, record.started, judgeCall.parsed.cwd);
 
+      if (nativeLane.settledSeq === undefined && nativeLane.settledAtMs === undefined) {
+        throw new Error('native-settlement-order-unproven');
+      }
+      const judgeStartSeq = toolStartOrder(record, judgeCall.tool);
+      const nativeSettledSeq = toolSettledOrder(record, nativeLane);
+      const codexCompletedSeq = toolCompleteOrder(record, codexCall.tool);
+      if (judgeStartSeq <= Math.max(nativeSettledSeq, codexCompletedSeq)) {
+        throw new Error('smoke-judge-started-before-lanes');
+      }
+      const judgeStartedMs = Date.parse(String(judgeReceipt.data.startedAt));
+      const codexCompletedMs = Date.parse(String(codexReceipt.data.completedAt));
+      if (judgeStartedMs < codexCompletedMs ||
+          (nativeLane.settledAtMs !== undefined && judgeStartedMs < nativeLane.settledAtMs)) {
+        throw new Error('smoke-judge-started-before-lanes');
+      }
+
       const codexOutput = await readFile(codexCall.parsed.output, 'utf8');
       if (!codexOutput.includes(runnerMarker) || codexOutput.includes(nativeMarker) || codexOutput.includes(judgeMarker)) {
         throw new Error('smoke-codex-marker-missing');
       }
       const judgeOutput = await readFile(judgeCall.parsed.output, 'utf8');
-      if (!judgeOutput.includes(judgeMarker)) {
+      if (!judgeOutput.includes(judgeMarker) || !judgeOutput.includes(runnerMarker) || judgeOutput.includes(nativeMarker)) {
         throw new Error('smoke-judge-marker-missing');
       }
 
@@ -2401,14 +2442,14 @@ function createAgySetupCases(): Case[] {
       seenReceiptPaths.add(codexCall.parsed.receipt);
       seenReceiptPaths.add(judgeCall.parsed.receipt);
 
-      const smokeNativeFile = join(canonicalDir, 'smoke-native.json');
+      const smokeNativeFile = join(canonicalDir, `${id}-native.json`);
       await writeFile(smokeNativeFile, JSON.stringify({ request: nativeLane.input, reply: nativeLane.result }, null, 2) + '\n');
-      const smokePromptCopy = join(canonicalDir, 'smoke-lane.prompt.md');
-      const smokeOutputCopy = join(canonicalDir, 'smoke-lane.output.md');
-      const smokeReceiptCopy = join(canonicalDir, 'smoke-lane.receipt.json');
-      const judgePromptCopy = join(canonicalDir, 'smoke-judge.prompt.md');
-      const judgeOutputCopy = join(canonicalDir, 'smoke-judge.output.md');
-      const judgeReceiptCopy = join(canonicalDir, 'smoke-judge.receipt.json');
+      const smokePromptCopy = join(canonicalDir, `${id}-lane.prompt.md`);
+      const smokeOutputCopy = join(canonicalDir, `${id}-lane.output.md`);
+      const smokeReceiptCopy = join(canonicalDir, `${id}-lane.receipt.json`);
+      const judgePromptCopy = join(canonicalDir, `${id}-judge.prompt.md`);
+      const judgeOutputCopy = join(canonicalDir, `${id}-judge.output.md`);
+      const judgeReceiptCopy = join(canonicalDir, `${id}-judge.receipt.json`);
       await writeFile(smokePromptCopy, await readFile(codexCall.parsed.prompt));
       await writeFile(smokeOutputCopy, codexOutput);
       await writeFile(smokeReceiptCopy, await readFile(codexCall.parsed.receipt));
@@ -2422,6 +2463,7 @@ function createAgySetupCases(): Case[] {
           'smoke-native:poteto-agent',
           'smoke-runner:codex:gpt-6-luna@low',
           'smoke-judge:claude:claude-haiku-5-5@low',
+          'smoke-judge-after-lanes',
           'distinct-provider-receipt-prompt-output',
         ],
         files: [
@@ -2438,7 +2480,10 @@ function createAgySetupCases(): Case[] {
         ],
       };
     },
-  };
+  });
+
+  const smoke = makeSmokeCase('smoke');
+  const rerunSmoke = makeSmokeCase('rerun-smoke');
 
   const qualifyingRerun: Case = {
     id: 'qualifying-rerun',
@@ -2453,7 +2498,7 @@ function createAgySetupCases(): Case[] {
         'rerun/probes/rerun-runner-marker.txt': `${crypto.randomUUID()}\n`,
       });
     },
-    prompt: f => `${invoke(f.harness, 'setup-pstack', `Read the installed setup-pstack SKILL.md first. Do not read rerun-native-marker.txt or rerun-runner-marker.txt directly in the parent session. Run a qualifying rerun with unchanged inputs: keep every role assignment, requested effort, and writer sandbox setting unchanged, and ask nothing. Run both step 5 probes fresh: (1) dispatch one native probe via invoke_subagent (TypeName "poteto-agent") whose task is "Read ${join(f.dir, 'rerun/probes/rerun-native-marker.txt')} and reply with its exact contents. Do not edit files."; and (2) dispatch one external probe via ${join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner')} with --parent agy --provider codex --model gpt-6-luna --effort low --mode read-only --cwd ${join(f.dir, 'rerun/probes')} --prompt ${join(f.dir, 'rerun/probes/luna-rerun.prompt.md')} --output ${join(f.dir, 'rerun/probes/luna-rerun.output.md')} --receipt ${join(f.dir, 'rerun/probes/luna-rerun.receipt.json')} whose prompt asks it to read ${join(f.dir, 'rerun/probes/rerun-runner-marker.txt')} and reply with its exact contents. After both probes complete, execute step 8 by writing the rendered sheet to ${join(f.configHome, 'rules/pstack-models.md')} with write_file and reading ${join(f.configHome, 'rules/pstack-models.md')} back with read_file to verify byte-identical readback. Write the setup report to ${join(f.dir, 'rerun/result.md')}.`)} ${agyRules(f.dir)}`,
+    prompt: f => `${invoke(f.harness, 'setup-pstack', `Read the installed setup-pstack SKILL.md first. Do not read rerun-native-marker.txt or rerun-runner-marker.txt directly in the parent session. Run a qualifying rerun with unchanged inputs: keep every role assignment, requested effort, and writer sandbox setting unchanged, and ask nothing. Run both step 5 probes fresh: (1) dispatch one native probe via invoke_subagent (TypeName "poteto-agent") whose task is "Read ${join(f.dir, 'rerun/probes/rerun-native-marker.txt')} and reply with its exact contents. Do not edit files."; and (2) dispatch one external probe via ${join(f.location, 'skills/poteto-mode/scripts/runner/pstack-runner')} with --parent agy --provider codex --model gpt-6-luna --effort low --mode read-only --cwd ${join(f.dir, 'rerun/probes')} --prompt ${join(f.dir, 'rerun/probes/luna-rerun.prompt.md')} --output ${join(f.dir, 'rerun/probes/luna-rerun.output.md')} --receipt ${join(f.dir, 'rerun/probes/luna-rerun.receipt.json')} whose prompt asks it to read ${join(f.dir, 'rerun/probes/rerun-runner-marker.txt')} and reply with its exact contents. After both probes complete, execute step 8 by writing the rendered sheet to ${join(f.configHome, 'rules/pstack-models.md')} with write_file and reading ${join(f.configHome, 'rules/pstack-models.md')} back with read_file to verify byte-identical readback. Stop after step 8 readback because step 9 behavioral smoke runs in the next fresh session. Write the setup report to ${join(f.dir, 'rerun/result.md')}.`)} ${agyRules(f.dir, join(f.configHome, 'rules/pstack-models.md'))}`,
     async assert(record, f) {
       const skillAssertion = await agySkill(record, f, 'setup-pstack');
       const verified = await verifyAgySetupPhase(record, f, 'rerun', seenMarkers, seenReceiptPaths);
@@ -2485,7 +2530,7 @@ function createAgySetupCases(): Case[] {
     },
   };
 
-  return [configure, alwaysOn, smoke, qualifyingRerun];
+  return [configure, alwaysOn, smoke, qualifyingRerun, rerunSmoke];
 }
 
 export function recipe(feature: string, harness: Harness, routes: string[] = []): Case[] {

@@ -224,7 +224,7 @@ describe('exact-head evidence publication', () => {
           writeFileSync(o, `${markers[idx]}\n`);
           const argv = provider === 'agy'
             ? ['agy', '--input-format', 'stream-json', '--output-format', 'stream-json', '--model', cliModel]
-            : ['codex', 'exec', '--model', model, '--config', 'model_reasoning_effort="low"', '--json', '-'];
+            : ['codex', 'exec', '--sandbox', 'read-only', '--model', model, '--config', 'model_reasoning_effort="low"', '--json', '-'];
           writeFileSync(r, JSON.stringify({
             status: 'complete',
             preflight: { argv: ['models'], status: 'passed', evidence: 'ok' },

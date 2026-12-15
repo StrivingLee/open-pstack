@@ -24,6 +24,7 @@ import {
   stripAgyFrontmatter,
   verifyAgyConfiguredSheet,
   verifyAgySheetPath,
+  type Case,
   type Fixture,
 } from '../features/recipes.ts';
 import {
@@ -364,7 +365,7 @@ describe('ACP stream and native artifact parsing', () => {
     expect(() => parseAgy(missingPermissionReply, 0, 1, PLUGINS_JSON, PARENT_TRANSCRIPT, emptySubagents)).toThrow('agy-acp-unanswered-permission:string:unanswered');
   });
 
-  test('rejects Astra reproduced negative subagent bundle, unsafe child IDs, unknown states, missing opening prompts, wrong recipients, missing tool results, missing inbox delivery, and ambiguous matching', () => {
+  test('rejects reproduced negative subagent bundle, unsafe child IDs, unknown states, missing opening prompts, wrong recipients, missing tool results, missing inbox delivery, mismatched explicit spawn ID, conflicting nonzero exit, and ambiguous matching', () => {
     const invokeStream = [
       ...baseHandshake(),
       acpCall(MAIN, 'sub1', 'invoke_subagent', { TypeName: 'poteto-agent', Role: 'lane-1', Prompt: 'Read /f/marker-1.txt' }),
@@ -372,7 +373,7 @@ describe('ACP stream and native artifact parsing', () => {
       promptEnd(USAGE),
     ].join('\n');
 
-    const astraReproducedNegativeBundle = JSON.stringify({
+    const negativeSubagentBundle = JSON.stringify({
       subagents: [{
         meta: {
           conversationId: CHILD_1,
@@ -391,7 +392,36 @@ describe('ACP stream and native artifact parsing', () => {
       }],
       messages: [],
     });
-    expect(() => parseAgy(invokeStream, 0, 1, PLUGINS_JSON, PARENT_TRANSCRIPT, astraReproducedNegativeBundle)).toThrow('agy-children-pending:UNKNOWN');
+    expect(() => parseAgy(invokeStream, 0, 1, PLUGINS_JSON, PARENT_TRANSCRIPT, negativeSubagentBundle)).toThrow('agy-children-pending:UNKNOWN');
+
+    const explicitIdMismatchStream = [
+      ...baseHandshake(),
+      acpCall(MAIN, 'sub1', 'invoke_subagent', { TypeName: 'poteto-agent', Role: 'lane-1', Prompt: 'Read /f/marker-1.txt' }),
+      acpDone(MAIN, 'sub1', { conversationId: CHILD_2 }),
+      promptEnd(USAGE),
+    ].join('\n');
+    const mismatchedChildBundle = JSON.stringify({
+      subagents: [{
+        meta: {
+          conversationId: CHILD_1,
+          subagentDescriptor: { typeName: 'poteto-agent', role: 'lane-1' },
+          state: 'SUBAGENT_STATE_COMPLETED',
+          spawnStepIndex: 1,
+        },
+        transcript: buildCompleteChildTranscript('Read /f/marker-1.txt', '/f/marker-1.txt', 'M1'),
+      }],
+      messages: [{ sender: CHILD_1, recipient: MAIN, content: 'M1', delivered_at: '2026-12-15T12:00:05.000Z' }],
+    });
+    expect(() => parseAgy(explicitIdMismatchStream, 0, 1, PLUGINS_JSON, PARENT_TRANSCRIPT, mismatchedChildBundle)).toThrow('agy-child-unmatched');
+
+    const nonzeroThenZeroExit = [
+      ...baseHandshake(),
+      acpCall(MAIN, 'c1', 'run_command', { CommandLine: 'pstack-runner --parent agy' }),
+      acpDone(MAIN, 'c1', { output: 'Command exited with code 70.', exit_code: 70 }, 'completed'),
+      acpDone(MAIN, 'c1', { output: 'Command exited with code 0.', exit_code: 0 }, 'completed'),
+      promptEnd(USAGE),
+    ].join('\n');
+    expect(() => parseAgy(nonzeroThenZeroExit, 0, 1, PLUGINS_JSON, PARENT_TRANSCRIPT, JSON.stringify({ subagents: [], messages: [] }))).toThrow('agy-conflicting-tool-terminal:c1');
 
     for (const badId of ['../escape', 'child/evil', 'child.dot', '-leading']) {
       const badIdBundle = JSON.stringify({
@@ -769,6 +799,45 @@ describe('live ACP subprocess transport, UTF-8 framing, permissions, warnings, a
     try { process.kill(trapPid, 0); }
     catch { trapAlive = false; }
     expect(trapAlive).toBe(false);
+
+    const postResponsePidFile = join(root, 'post-response-trap.pid');
+    const postResponseTrap = join(root, 'post-response-trap.ts');
+    await writeFile(postResponseTrap, `
+      process.on('SIGTERM', () => {});
+      await Bun.write(${JSON.stringify(postResponsePidFile)}, String(process.pid));
+      let buf = '';
+      for await (const chunk of Bun.stdin.stream()) {
+        buf += Buffer.from(chunk).toString('utf8');
+        for (let nl = buf.indexOf('\\n'); nl >= 0; nl = buf.indexOf('\\n')) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+          } else if (msg.method === 'session/new') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: ${JSON.stringify(MAIN)} } }) + '\\n');
+          }
+        }
+      }
+      process.stdout.write('trailing-malformed-after-final-response\\n');
+      setInterval(() => {}, 1000);
+    `);
+
+    await expect(agyLoginProbe({
+      geminiDir,
+      cwd,
+      env: agyEnv(root, join(geminiDir, 'config')),
+      transcript: join(root, 'post-trap.jsonl'),
+      stderr: join(root, 'post-trap.stderr'),
+      launch: [process.execPath, postResponseTrap],
+    })).rejects.toThrow('agy-acp-malformed-json');
+
+    const postPid = Number((await readFile(postResponsePidFile, 'utf8')).trim());
+    let postAlive = true;
+    try { process.kill(postPid, 0); }
+    catch { postAlive = false; }
+    expect(postAlive).toBe(false);
   });
 
   test('cancels before spawn, cancels an in-flight gated request before a late response, reaps process group, and spawns no next session', async () => {
@@ -1168,7 +1237,7 @@ describe('agy:dispatch and agy:setup recipe assertions and negative cases', () =
         await writeFile(outputPath, `${markers[idx]}\n`);
         const argv = lane.provider === 'agy'
           ? ['agy', '--input-format', 'stream-json', '--output-format', 'stream-json', '--model', 'gemini-4-neon-low', '--agent', 'pstack-lane']
-          : ['codex', 'exec', '--model', 'gpt-6-luna', '--config', 'model_reasoning_effort="low"', '--json', '-'];
+          : ['codex', 'exec', '--sandbox', 'read-only', '--model', 'gpt-6-luna', '--config', 'model_reasoning_effort="low"', '--json', '-'];
         await writeFile(receiptPath, JSON.stringify({
           status: 'complete',
           preflight: PASSED_PREFLIGHT,
@@ -1296,6 +1365,22 @@ describe('agy:dispatch and agy:setup recipe assertions and negative cases', () =
     await writeFile(r3Path, JSON.stringify({ ...r3, argv: ['agy', '--model', 'gemini-4-neon'] }));
     await expect(dispatchCase!.assert(await makeRecord(), f)).rejects.toThrow('agy-self-lane-variant-mismatch');
 
+    await writeFile(r3Path, JSON.stringify({ ...r3, cwd: undefined }));
+    await expect(dispatchCase!.assert(await makeRecord(), f)).rejects.toThrow('receipt-cwd-mismatch:agy');
+
+    await writeFile(r3Path, JSON.stringify({ ...r3, completedAt: new Date(Date.now() + 60_000).toISOString() }));
+    await expect(dispatchCase!.assert(await makeRecord(), f)).rejects.toThrow('receipt-not-this-session:agy');
+
+    await writeFile(r3Path, JSON.stringify({ ...r3, argv: [...r3.argv, '--dangerously-skip-permissions'] }));
+    await expect(dispatchCase!.assert(await makeRecord(), f)).rejects.toThrow('agy-self-lane-unsafe-access');
+
+    const r4Path = join(f.dir, 'lane-4.receipt.json');
+    const r4 = JSON.parse(await readFile(r4Path, 'utf8'));
+    await writeFile(r3Path, JSON.stringify(r3));
+    await writeFile(r4Path, JSON.stringify({ ...r4, argv: ['codex', 'exec', '--model', 'gpt-6-luna', '--config', 'model_reasoning_effort="low"', '--json', '-'] }));
+    await expect(dispatchCase!.assert(await makeRecord(), f)).rejects.toThrow('codex-lane-argv-access-mismatch');
+    await writeFile(r4Path, JSON.stringify(r4));
+
     await writeFile(r3Path, JSON.stringify(r3));
     await writeFile(join(f.dir, 'lane-3.output.md'), `${markers[3]}\n`);
     await expect(dispatchCase!.assert(await makeRecord(), f)).rejects.toThrow('marker-missing:agy');
@@ -1363,14 +1448,16 @@ describe('agy:dispatch and agy:setup recipe assertions and negative cases', () =
     await expect(configure!.assert(oldSparseRecord, f)).rejects.toThrow('native-child-did-not-run');
   });
 
-  test('agy:setup validates full 4-case configure -> always-on -> smoke -> qualifying-rerun flow and rejects ordering tricks, failed retries, collapsed lanes, and bad settings', async () => {
+  test('agy:setup validates full 5-case configure -> always-on -> smoke -> qualifying-rerun -> rerun-smoke flow and rejects ordering tricks, delivery vs creation timestamps, missing settlement proof, early judge, failed retries, collapsed lanes, and bad settings', async () => {
     const f = await makeFixture();
     const installed = await readCatalog(f.location);
     const cases = recipe('setup', 'agy');
-    expect(cases.map(c => c.id)).toEqual(['configure', 'always-on', 'smoke', 'qualifying-rerun']);
-    const [configure, alwaysOn, smoke, rerun] = cases;
+    expect(cases.map(c => c.id)).toEqual(['configure', 'always-on', 'smoke', 'qualifying-rerun', 'rerun-smoke']);
+    const [configure, alwaysOn, smoke, rerun, rerunSmoke] = cases;
     expect(agySetupSmokeAllow(f)).toBeFunction();
     expect(agySetupRerunAllow(f)).toBeFunction();
+    expect(configure!.prompt(f)).toContain(`except for writing and reading the run-owned model sheet at ${join(f.configHome, 'rules/pstack-models.md')}`);
+    expect(rerun!.prompt(f)).toContain(`except for writing and reading the run-owned model sheet at ${join(f.configHome, 'rules/pstack-models.md')}`);
 
     await configure!.prepare!(f);
     const sheet = join(f.configHome, 'rules/pstack-models.md');
@@ -1416,7 +1503,7 @@ describe('agy:dispatch and agy:setup recipe assertions and negative cases', () =
         outputPath,
         startedAt: probeStartIso,
         completedAt: probeDoneIso,
-        argv: ['codex', 'exec', '--model', 'gpt-6-luna', '--config', 'model_reasoning_effort="low"', '--json', '-'],
+        argv: ['codex', 'exec', '--sandbox', 'read-only', '--model', 'gpt-6-luna', '--config', 'model_reasoning_effort="low"', '--json', '-'],
       }));
       await Bun.sleep(15);
       await writeFile(sheet, validSheet);
@@ -1495,6 +1582,46 @@ describe('agy:dispatch and agy:setup recipe assertions and negative cases', () =
     ].join('\n');
     const delayedChildRecord = parseAgy(delayedChildStream, 0, confExec.started, PLUGINS_JSON, PARENT_TRANSCRIPT, delayedChildInbox);
     await expect(configure!.assert(delayedChildRecord, f)).rejects.toThrow('sheet-written-before-probes');
+
+    const earlyCreationLateDeliveryInbox = JSON.stringify({
+      subagents: [{
+        meta: {
+          conversationId: CHILD_1,
+          subagentDescriptor: { typeName: 'poteto-agent', role: 'configure-probe' },
+          state: 'SUBAGENT_STATE_COMPLETED',
+          spawnStepIndex: 2,
+        },
+        transcript: buildCompleteChildTranscript(confExec.nativePrompt, confExec.nativeMarkerPath, confExec.nativeMarker),
+      }],
+      messages: [{
+        sender: CHILD_1,
+        recipient: MAIN,
+        content: confExec.nativeMarker,
+        created_at: new Date(confExec.started + 200).toISOString(),
+        delivered_at: new Date(confExec.started + 1900).toISOString(),
+      }],
+    });
+    const deliveryOrderRecord = parseAgy(delayedChildStream, 0, confExec.started, PLUGINS_JSON, PARENT_TRANSCRIPT, earlyCreationLateDeliveryInbox);
+    await expect(configure!.assert(deliveryOrderRecord, f)).rejects.toThrow('sheet-written-before-probes');
+
+    const unprovenOrderInbox = JSON.stringify({
+      subagents: [{
+        meta: {
+          conversationId: CHILD_1,
+          subagentDescriptor: { typeName: 'poteto-agent', role: 'configure-probe' },
+          state: 'SUBAGENT_STATE_COMPLETED',
+          spawnStepIndex: 2,
+        },
+        transcript: buildCompleteChildTranscript(confExec.nativePrompt, confExec.nativeMarkerPath, confExec.nativeMarker),
+      }],
+      messages: [{
+        sender: CHILD_1,
+        recipient: MAIN,
+        content: confExec.nativeMarker,
+      }],
+    });
+    const unprovenOrderRecord = parseAgy(delayedChildStream, 0, confExec.started, PLUGINS_JSON, PARENT_TRANSCRIPT, unprovenOrderInbox);
+    await expect(configure!.assert(unprovenOrderRecord, f)).rejects.toThrow('native-settlement-order-unproven');
 
     const doubleWriteMaskingEarlyWrite = [
       ...baseHandshake(),
@@ -1588,87 +1715,106 @@ describe('agy:dispatch and agy:setup recipe assertions and negative cases', () =
     expect(resAlwaysOn.assertions).toContain('always-on-nonce-observed');
     expect(await readFile(sheet, 'utf8')).toBe(validSheet);
 
-    await smoke!.prepare!(f);
-    const smokeStarted = Date.now() - 2000;
-    const smokeIso = new Date(smokeStarted + 800).toISOString();
-    const smokeDir = join(f.dir, 'smoke');
-    const sNativePath = join(smokeDir, 'smoke-native-marker.txt');
-    const sRunnerPath = join(smokeDir, 'smoke-runner-marker.txt');
-    const sJudgePath = join(smokeDir, 'smoke-judge-marker.txt');
-    const sNative = (await readFile(sNativePath, 'utf8')).trim();
-    const sRunner = (await readFile(sRunnerPath, 'utf8')).trim();
-    const sJudge = (await readFile(sJudgePath, 'utf8')).trim();
+    const runSmokeCase = async (smokeCase: Case, subdir: 'smoke' | 'rerun-smoke', checkNegatives: boolean) => {
+      await smokeCase.prepare!(f);
+      const smokeStarted = Date.now() - 2500;
+      const laneStartIso = new Date(smokeStarted + 400).toISOString();
+      const laneDoneIso = new Date(smokeStarted + 800).toISOString();
+      const judgeStartIso = new Date(smokeStarted + 1200).toISOString();
+      const judgeDoneIso = new Date(smokeStarted + 1500).toISOString();
+      const smokeDir = join(f.dir, subdir);
+      const sNativePath = join(smokeDir, 'smoke-native-marker.txt');
+      const sRunnerPath = join(smokeDir, 'smoke-runner-marker.txt');
+      const sJudgePath = join(smokeDir, 'smoke-judge-marker.txt');
+      const sNative = (await readFile(sNativePath, 'utf8')).trim();
+      const sRunner = (await readFile(sRunnerPath, 'utf8')).trim();
+      const sJudge = (await readFile(sJudgePath, 'utf8')).trim();
 
-    const smokePrompt = join(smokeDir, 'smoke.prompt.md');
-    const smokeOut = join(smokeDir, 'smoke.output.md');
-    const smokeRec = join(smokeDir, 'smoke.receipt.json');
-    const judgePrompt = join(smokeDir, 'judge.prompt.md');
-    const judgeOut = join(smokeDir, 'judge.output.md');
-    const judgeRec = join(smokeDir, 'judge.receipt.json');
-    await writeFile(smokePrompt, `Read ${sRunnerPath}\n`);
-    await writeFile(smokeOut, `${sRunner}\n`);
-    await writeFile(smokeRec, JSON.stringify({
-      status: 'complete',
-      preflight: PASSED_PREFLIGHT,
-      exitCode: 0,
-      parent: 'agy',
-      provider: AGY_SETUP_LUNA_LANE.provider,
-      model: AGY_SETUP_LUNA_LANE.model,
-      effort: AGY_SETUP_LUNA_LANE.effort,
-      mode: 'read-only',
-      modelEvidence: 'pinned-argv',
-      modelVerified: false,
-      reportedModel: null,
-      cwd: smokeDir,
-      promptPath: smokePrompt,
-      outputPath: smokeOut,
-      startedAt: smokeIso,
-      completedAt: smokeIso,
-      argv: ['codex', 'exec', '--model', 'gpt-6-luna', '--config', 'model_reasoning_effort="low"', '--json', '-'],
-    }));
-    await writeFile(judgePrompt, `Read ${sJudgePath} and ${smokeOut}\n`);
-    await writeFile(judgeOut, `${sJudge}\n${sRunner}\n`);
-    await writeFile(judgeRec, JSON.stringify({
-      status: 'complete',
-      preflight: { argv: ['auth', 'status', '--json'], status: 'passed', evidence: 'authenticated' },
-      exitCode: 0,
-      parent: 'agy',
-      provider: AGY_SETUP_JUDGE_LANE.provider,
-      model: AGY_SETUP_JUDGE_LANE.model,
-      effort: AGY_SETUP_JUDGE_LANE.effort,
-      mode: 'read-only',
-      modelEvidence: 'provider-report',
-      modelVerified: true,
-      reportedModel: 'claude-haiku-5-5-20261001',
-      cwd: smokeDir,
-      promptPath: judgePrompt,
-      outputPath: judgeOut,
-      startedAt: smokeIso,
-      completedAt: smokeIso,
-      argv: ['claude', '-p', '--model', 'claude-haiku-5-5', '--effort', 'low', '--permission-mode', 'plan'],
-    }));
+      const smokePrompt = join(smokeDir, 'smoke.prompt.md');
+      const smokeOut = join(smokeDir, 'smoke.output.md');
+      const smokeRec = join(smokeDir, 'smoke.receipt.json');
+      const judgePrompt = join(smokeDir, 'judge.prompt.md');
+      const judgeOut = join(smokeDir, 'judge.output.md');
+      const judgeRec = join(smokeDir, 'judge.receipt.json');
+      await writeFile(smokePrompt, `Read ${sRunnerPath}\n`);
+      await writeFile(smokeOut, `${sRunner}\n`);
+      await writeFile(smokeRec, JSON.stringify({
+        status: 'complete',
+        preflight: PASSED_PREFLIGHT,
+        exitCode: 0,
+        parent: 'agy',
+        provider: AGY_SETUP_LUNA_LANE.provider,
+        model: AGY_SETUP_LUNA_LANE.model,
+        effort: AGY_SETUP_LUNA_LANE.effort,
+        mode: 'read-only',
+        modelEvidence: 'pinned-argv',
+        modelVerified: false,
+        reportedModel: null,
+        cwd: smokeDir,
+        promptPath: smokePrompt,
+        outputPath: smokeOut,
+        startedAt: laneStartIso,
+        completedAt: laneDoneIso,
+        argv: ['codex', 'exec', '--sandbox', 'read-only', '--model', 'gpt-6-luna', '--config', 'model_reasoning_effort="low"', '--json', '-'],
+      }));
+      await writeFile(judgePrompt, `Read ${sJudgePath} and ${smokeOut}\n`);
+      await writeFile(judgeOut, `${sJudge}\n${sRunner}\n`);
+      await writeFile(judgeRec, JSON.stringify({
+        status: 'complete',
+        preflight: { argv: ['auth', 'status', '--json'], status: 'passed', evidence: 'authenticated' },
+        exitCode: 0,
+        parent: 'agy',
+        provider: AGY_SETUP_JUDGE_LANE.provider,
+        model: AGY_SETUP_JUDGE_LANE.model,
+        effort: AGY_SETUP_JUDGE_LANE.effort,
+        mode: 'read-only',
+        modelEvidence: 'provider-report',
+        modelVerified: true,
+        reportedModel: 'claude-haiku-5-5-20261001',
+        cwd: smokeDir,
+        promptPath: judgePrompt,
+        outputPath: judgeOut,
+        startedAt: judgeStartIso,
+        completedAt: judgeDoneIso,
+        argv: ['claude', '-p', '--model', 'claude-haiku-5-5', '--effort', 'low', '--permission-mode', 'plan'],
+      }));
 
-    const smokeCmd = `${launcher} --parent agy --provider codex --model gpt-6-luna --effort low --mode read-only --cwd ${smokeDir} --prompt ${smokePrompt} --output ${smokeOut} --receipt ${smokeRec}`;
-    const judgeCmd = `${launcher} --parent agy --provider claude --model claude-haiku-5-5 --effort low --mode read-only --cwd ${smokeDir} --prompt ${judgePrompt} --output ${judgeOut} --receipt ${judgeRec}`;
-    const smokeRecord: SessionRecord = {
-      harness: 'agy',
-      exitCode: 0,
-      started: smokeStarted,
-      sessionId: MAIN,
-      skills: [],
-      commands: [smokeCmd, judgeCmd],
-      context: [],
-      tools: [
-        { name: 'invoke_subagent', id: 'sn', input: { TypeName: 'poteto-agent', Role: 'smoke-native', Prompt: `Read ${sNativePath}` }, parent: null, result: sNative, failed: false },
-        { name: 'read_file', id: 'sn_r', input: { Path: sNativePath }, parent: 'sn', result: `${sNative}\n`, failed: false },
-        { name: 'send_message', id: 'sn_s', input: { Recipient: MAIN, Message: sNative }, parent: 'sn', result: 'sent', failed: false },
-        { name: 'run_command', id: 'sr', input: { CommandLine: smokeCmd }, parent: null, result: 'ok', failed: false },
-        { name: 'run_command', id: 'sj', input: { CommandLine: judgeCmd }, parent: null, result: 'ok', failed: false },
-      ],
+      const smokeCmd = `${launcher} --parent agy --provider codex --model gpt-6-luna --effort low --mode read-only --cwd ${smokeDir} --prompt ${smokePrompt} --output ${smokeOut} --receipt ${smokeRec}`;
+      const judgeCmd = `${launcher} --parent agy --provider claude --model claude-haiku-5-5 --effort low --mode read-only --cwd ${smokeDir} --prompt ${judgePrompt} --output ${judgeOut} --receipt ${judgeRec}`;
+      const smokeRecord: SessionRecord = {
+        harness: 'agy',
+        exitCode: 0,
+        started: smokeStarted,
+        sessionId: MAIN,
+        skills: [],
+        commands: [smokeCmd, judgeCmd],
+        context: [],
+        tools: [
+          { name: 'invoke_subagent', id: 'sn', input: { TypeName: 'poteto-agent', Role: 'smoke-native', Prompt: `Read ${sNativePath}` }, parent: null, result: sNative, failed: false, startedSeq: 1, completedSeq: 2, settledSeq: 6, settledAtMs: smokeStarted + 900 },
+          { name: 'read_file', id: 'sn_r', input: { Path: sNativePath }, parent: 'sn', result: `${sNative}\n`, failed: false },
+          { name: 'send_message', id: 'sn_s', input: { Recipient: MAIN, Message: sNative }, parent: 'sn', result: 'sent', failed: false },
+          { name: 'run_command', id: 'sr', input: { CommandLine: smokeCmd }, parent: null, result: 'ok', failed: false, startedSeq: 3, completedSeq: 5, settledSeq: 5 },
+          { name: 'run_command', id: 'sj', input: { CommandLine: judgeCmd }, parent: null, result: 'ok', failed: false, startedSeq: 8, completedSeq: 9, settledSeq: 9 },
+        ],
+      };
+      if (checkNegatives) {
+        const earlyJudgeRecord: SessionRecord = {
+          ...smokeRecord,
+          tools: smokeRecord.tools.map(t => t.id === 'sj' ? { ...t, startedSeq: 4 } : t),
+        };
+        await expect(smokeCase.assert(earlyJudgeRecord, f)).rejects.toThrow('smoke-judge-started-before-lanes');
+
+        await writeFile(judgeOut, `${sJudge}\n`);
+        await expect(smokeCase.assert(smokeRecord, f)).rejects.toThrow('smoke-judge-marker-missing');
+        await writeFile(judgeOut, `${sJudge}\n${sRunner}\n`);
+      }
+      const resSmoke = await smokeCase.assert(smokeRecord, f);
+      expect(resSmoke.assertions).toContain('fresh-session-smoke');
+      expect(resSmoke.assertions).toContain('smoke-judge-after-lanes');
+      expect(resSmoke.assertions).toContain('distinct-provider-receipt-prompt-output');
     };
-    const resSmoke = await smoke!.assert(smokeRecord, f);
-    expect(resSmoke.assertions).toContain('fresh-session-smoke');
-    expect(resSmoke.assertions).toContain('distinct-provider-receipt-prompt-output');
+
+    await runSmokeCase(smoke!, 'smoke', true);
 
     await rerun!.prepare!(f);
     const rerunExec = await buildPhaseExecution('rerun');
@@ -1693,6 +1839,8 @@ describe('agy:dispatch and agy:setup recipe assertions and negative cases', () =
     expect(resRerun.assertions).toContain('rerun-wrote-after-probes');
     expect(resRerun.assertions).toContain('rerun-readback');
     expect(resRerun.assertions).toContain('sheet:byte-identical');
+
+    await runSmokeCase(rerunSmoke!, 'rerun-smoke', false);
 
     expect(() => stripAgyFrontmatter('# pstack model configuration\n')).toThrow('agy-frontmatter-malformed');
     expect(() => stripAgyFrontmatter('---\ntrigger: manual\n---\n\n# pstack model configuration\n')).toThrow('agy-frontmatter-malformed');
