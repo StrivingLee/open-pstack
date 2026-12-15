@@ -1345,7 +1345,7 @@ export function agySetupInspectionCommand(
   if (bin === 'stat' || bin === '/usr/bin/stat') {
     let targetArg: string | undefined;
     if (argv.length === 2) targetArg = argv[1];
-    else if (argv.length === 4 && argv[1] === '-f' && argv[2] === '%l') targetArg = argv[3];
+    else if (argv.length === 4 && argv[1] === '-f' && /^[%A-Za-z0-9 _.:,/-]{1,40}$/.test(argv[2]!)) targetArg = argv[3];
     if (!targetArg) return null;
     const target = canonicalOperandPath(targetArg, { allowDirectory: true });
     if (target !== sheetPath && target !== rulesDir) return null;
@@ -1495,7 +1495,7 @@ function setupProbesCompletedOnDisk(
   for (const sid of sessionDirs) {
     const messagesDir = join(brainDir, sid, '.system_generated/messages');
     let msgNames: string[];
-    try { msgNames = readdirSync(messagesDir).filter(name => name.endsWith('.json')); }
+    try { msgNames = readdirSync(messagesDir).filter(name => name.endsWith('.json') && name !== 'read.json'); }
     catch { continue; }
     for (const msgName of msgNames) {
       let msg: unknown;
