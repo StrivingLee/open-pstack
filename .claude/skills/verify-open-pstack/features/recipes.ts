@@ -1345,10 +1345,10 @@ export function agySetupInspectionCommand(
   if (bin === 'stat' || bin === '/usr/bin/stat') {
     let targetArg: string | undefined;
     if (argv.length === 2) targetArg = argv[1];
-    else if (argv.length === 4 && argv[1] === '-f' && /^[%A-Za-z0-9 _.:,/-]{1,40}$/.test(argv[2]!)) targetArg = argv[3];
+    else if (argv.length === 4 && argv[1] === '-f' && /^[%A-Za-z0-9 _.:=,/-]{1,64}$/.test(argv[2]!)) targetArg = argv[3];
     if (!targetArg) return null;
     const target = canonicalOperandPath(targetArg, { allowDirectory: true });
-    if (target !== sheetPath && target !== rulesDir) return null;
+    if (target !== sheetPath && target !== rulesDir && target !== canonicalConfig) return null;
     return { kind: 'stat' };
   }
   if (bin === 'printenv' || bin === '/usr/bin/printenv') {
