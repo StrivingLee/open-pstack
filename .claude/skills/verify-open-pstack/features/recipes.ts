@@ -1730,6 +1730,11 @@ export function agyReceipt(
           matched = true;
           break;
         }
+        if (flag.length === 2 && !flag.startsWith('--') && arg.startsWith(flag) && arg.length > 2) {
+          values.push(arg.slice(2));
+          matched = true;
+          break;
+        }
       }
       if (matched) continue;
     }

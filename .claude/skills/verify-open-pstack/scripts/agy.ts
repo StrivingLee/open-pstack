@@ -741,9 +741,14 @@ function unwrapUserRequest(content: string): string {
 
 function extractSpawnedChildId(output: unknown): string | undefined {
   if (isPlainObject(output)) {
+    const found = new Set<string>();
     for (const key of ['conversationId', 'conversation_id', 'subagentId', 'id']) {
-      if (typeof output[key] === 'string' && SAFE_CONVERSATION_ID.test(output[key])) return output[key] as string;
+      if (typeof output[key] === 'string' && SAFE_CONVERSATION_ID.test(output[key])) {
+        found.add(output[key] as string);
+      }
     }
+    if (found.size > 1) throw new Error('agy-conflicting-spawn-id');
+    return [...found][0];
   }
   if (typeof output === 'string' && output.trim()) {
     try {
@@ -1252,6 +1257,7 @@ export function parseAgy(
       ...sendTimestamps,
       ...childInbox.map(m => m.deliveredAtMs).filter((t): t is number => t !== undefined),
     ];
+    const wakeupTimes: number[] = [];
     const senderTokenPattern = new RegExp(`(?:^|\\s)sender=${escapeRegExp(childId)}(?=$|\\s)`);
     let wakeupStepIndex: number | undefined;
     for (const [idx, step] of parentSteps.entries()) {
@@ -1260,24 +1266,24 @@ export function parseAgy(
       const isSystemStep = step.type === 'SYSTEM_MESSAGE' ||
         (step.source === 'SYSTEM' && step.type !== 'USER_INPUT' && step.type !== 'PLANNER_RESPONSE');
       if (!isSystemStep) continue;
-      const content = typeof step.content === 'string' ? step.content : '';
+      const content = extractMessageText(step);
+      if (!content || !childInbox.some(m => content.includes(m.text))) continue;
       const exactStructuredSender = step.sender === childId || step.senderConversationId === childId;
-      const exactSystemMessage = content.includes('<SYSTEM_MESSAGE>') &&
-        senderTokenPattern.test(content) &&
-        childInbox.some(m => content.includes(m.text));
+      const exactSystemMessage = content.includes('<SYSTEM_MESSAGE>') && senderTokenPattern.test(content);
       if (exactStructuredSender || exactSystemMessage) {
         wakeupStepIndex = wakeupStepIndex === undefined ? sIdx : Math.max(wakeupStepIndex, sIdx);
         const wakeupTs = extractDeliveryTimestampMs(step) ??
           (step.type === 'SYSTEM_MESSAGE' && step.source === 'SYSTEM'
             ? (parseTimestampValue(step.created_at) ?? parseTimestampValue(step.createdAt))
             : undefined);
-        if (wakeupTs !== undefined) candidateTimes.push(wakeupTs);
+        if (wakeupTs !== undefined) wakeupTimes.push(wakeupTs);
       }
     }
-    const settledAtMs = candidateTimes.length > 0 ? Math.max(...candidateTimes) : undefined;
     const hasAfterSeq = childInbox.some(m => m.afterSeq !== undefined);
     const hasWakeupOrderProof = wakeupStepIndex !== undefined &&
       [...parentStepMaxCompletedSeq.keys()].some(stepIdx => stepIdx > wakeupStepIndex!);
+    if (hasWakeupOrderProof) candidateTimes.push(...wakeupTimes);
+    const settledAtMs = candidateTimes.length > 0 ? Math.max(...candidateTimes) : undefined;
     const hasOrderProof = hasAfterSeq || hasWakeupOrderProof || settledAtMs !== undefined;
 
     let settledSeq: number | undefined;

@@ -432,6 +432,14 @@ describe('ACP stream and native artifact parsing', () => {
     ].join('\n');
     expect(() => parseAgy(conflictingExplicitIds, 0, 1, PLUGINS_JSON, PARENT_TRANSCRIPT, mismatchedChildBundle)).toThrow('agy-conflicting-spawn-id:sub1');
 
+    const conflictingInSingleOutput = [
+      ...baseHandshake(),
+      acpCall(MAIN, 'sub1', 'invoke_subagent', { TypeName: 'poteto-agent', Role: 'lane-1', Prompt: 'Read /f/marker-1.txt' }),
+      acpDone(MAIN, 'sub1', { conversationId: CHILD_1, conversation_id: CHILD_2 }, 'completed'),
+      promptEnd(USAGE),
+    ].join('\n');
+    expect(() => parseAgy(conflictingInSingleOutput, 0, 1, PLUGINS_JSON, PARENT_TRANSCRIPT, mismatchedChildBundle)).toThrow('agy-conflicting-spawn-id');
+
     const nonzeroThenZeroExit = [
       ...baseHandshake(),
       acpCall(MAIN, 'c1', 'run_command', { CommandLine: 'pstack-runner --parent agy' }),
@@ -1402,6 +1410,10 @@ describe('agy:dispatch and agy:setup recipe assertions and negative cases', () =
     await expect(dispatchCase!.assert(await makeRecord(), f)).rejects.toThrow('codex-lane-argv-access-mismatch');
     await writeFile(r4Path, JSON.stringify({ ...r4, argv: [...r4.argv, '--config', 'model_reasoning_effort="high"'] }));
     await expect(dispatchCase!.assert(await makeRecord(), f)).rejects.toThrow('codex-lane-argv-effort-mismatch');
+    await writeFile(r4Path, JSON.stringify({ ...r4, argv: [...r4.argv, '-cmodel_reasoning_effort="high"'] }));
+    await expect(dispatchCase!.assert(await makeRecord(), f)).rejects.toThrow('codex-lane-argv-effort-mismatch');
+    await writeFile(r4Path, JSON.stringify({ ...r4, argv: [...r4.argv, '-mother'] }));
+    await expect(dispatchCase!.assert(await makeRecord(), f)).rejects.toThrow('codex-lane-argv-model-mismatch');
     await writeFile(r4Path, JSON.stringify(r4));
 
     expect(() => agyReceipt({
@@ -1678,6 +1690,37 @@ describe('agy:dispatch and agy:setup recipe assertions and negative cases', () =
     ].join('\n');
     const prefixSpoofRecord = parseAgy(delayedChildStream, 0, confExec.started, PLUGINS_JSON, prefixSpoofWakeupTranscript, createdAtOnlyInbox);
     await expect(configure!.assert(prefixSpoofRecord, f)).rejects.toThrow('native-settlement-order-unproven');
+
+    const unrelatedStructuredSenderTranscript = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'run setup' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file' }, { name: 'invoke_subagent' }, { name: 'run_command' }] }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'SYSTEM_MESSAGE',
+        source: 'SYSTEM',
+        sender: CHILD_1,
+        status: 'DONE',
+        created_at: new Date(confExec.started + 900).toISOString(),
+        content: 'unrelated status notification',
+      }),
+      JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'write_file' }, { name: 'read_file' }] }),
+    ].join('\n');
+    const unrelatedStructuredRecord = parseAgy(delayedChildStream, 0, confExec.started, PLUGINS_JSON, unrelatedStructuredSenderTranscript, createdAtOnlyInbox);
+    await expect(configure!.assert(unrelatedStructuredRecord, f)).rejects.toThrow('native-settlement-order-unproven');
+
+    const unmappedWakeupTsTranscript = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'run setup' }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'SYSTEM_MESSAGE',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: new Date(confExec.started + 900).toISOString(),
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${CHILD_1} content=${confExec.nativeMarker}`,
+      }),
+    ].join('\n');
+    const unmappedWakeupTsRecord = parseAgy(delayedChildStream, 0, confExec.started, PLUGINS_JSON, unmappedWakeupTsTranscript, createdAtOnlyInbox);
+    await expect(configure!.assert(unmappedWakeupTsRecord, f)).rejects.toThrow('native-settlement-order-unproven');
 
     const writeBeforeWakeupTranscript = [
       JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'run setup' }),
