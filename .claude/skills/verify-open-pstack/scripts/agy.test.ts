@@ -194,6 +194,73 @@ describe('ACP stream and native artifact parsing', () => {
     ]);
   });
 
+  test('accepts completed background-task RUNNING steps, task inbox messages, and SYSTEM_MESSAGE child openers while failing closed on unsettled or spoofed ones', () => {
+    const stream = [
+      ...baseHandshake(),
+      acpCall(MAIN, 'sub1', 'invoke_subagent', { TypeName: 'poteto-agent', Role: 'lane-1', Prompt: 'Read /f/m1.txt' }),
+      acpCall(MAIN, 'cmd1', 'run_command', { CommandLine: '/isolated/pstack-runner --parent agy' }),
+      acpDone(MAIN, 'sub1'),
+      acpDone(MAIN, 'cmd1', { output: 'Command exited with code 0.', exit_code: 0 }),
+      promptEnd(USAGE),
+    ].join('\n');
+
+    const parentWithCompletedBg = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'go' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'invoke_subagent' }, { name: 'run_command' }] }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Subagent started' }),
+      JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${MAIN}/task-3\n` }),
+      JSON.stringify({ step_index: 4, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T18:00:05Z sender=${MAIN}/task-3 priority=MESSAGE_PRIORITY_HIGH content=Task finished` }),
+    ].join('\n');
+
+    const sysOpenChild = [
+      JSON.stringify({
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T18:00:01Z sender=${MAIN} priority=MESSAGE_PRIORITY_HIGH content=Read /f/m1.txt\n</SYSTEM_MESSAGE>`,
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'read_file', args: { Path: JSON.stringify('/f/m1.txt') } },
+          { name: 'send_message', args: { Recipient: JSON.stringify(MAIN), Message: JSON.stringify('M1') } },
+        ],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'M1\n' }),
+      JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', content: 'Message sent' }),
+    ].join('\n');
+
+    const bundle = JSON.stringify({
+      subagents: [{
+        meta: { conversationId: CHILD_1, subagentDescriptor: { typeName: 'poteto-agent', role: 'lane-1' }, state: 'SUBAGENT_STATE_ALIVE', spawnStepIndex: 2 },
+        transcript: sysOpenChild,
+      }],
+      messages: [
+        { sender: `${MAIN}/task-3`, recipient: MAIN, timestamp: '2026-12-15T18:00:05Z', content: 'Task finished' },
+        { sender: CHILD_1, recipient: MAIN, timestamp: '2026-12-15T18:00:04Z', content: 'M1' },
+      ],
+    });
+
+    const parsed = parseAgy(stream, 0, 100, PLUGINS_JSON, parentWithCompletedBg, bundle);
+    expect(parsed.tools.find(t => t.id === 'sub1')?.result).toBe('M1');
+    expect(parsed.commands).toEqual(['/isolated/pstack-runner --parent agy']);
+
+    const parentWithoutBgCompletion = parentWithCompletedBg.split('\n').slice(0, 4).join('\n');
+    expect(() => parseAgy(stream, 0, 100, PLUGINS_JSON, parentWithoutBgCompletion, bundle)).toThrow('agy-transcript-step-not-done:RUNNING');
+
+    const wrongSenderChildBundle = JSON.stringify({
+      subagents: [{
+        meta: { conversationId: CHILD_1, subagentDescriptor: { typeName: 'poteto-agent', role: 'lane-1' }, state: 'SUBAGENT_STATE_ALIVE', spawnStepIndex: 2 },
+        transcript: sysOpenChild.replace(`sender=${MAIN}`, `sender=${CHILD_2}`),
+      }],
+      messages: [{ sender: CHILD_1, recipient: MAIN, timestamp: '2026-12-15T18:00:04Z', content: 'M1' }],
+    });
+    expect(() => parseAgy(stream, 0, 100, PLUGINS_JSON, parentWithCompletedBg, wrongSenderChildBundle)).toThrow(`agy-child-opening-missing:${CHILD_1}`);
+  });
+
   test('fails closed on provider warning chunks, missing usage, JSON-RPC errors, wrong session, pending/failed/denied tools, conflicting terminal statuses, and invalid permission ID pairing', () => {
     const emptySubagents = JSON.stringify({ subagents: [], messages: [] });
 

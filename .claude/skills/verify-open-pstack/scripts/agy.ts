@@ -647,7 +647,7 @@ export async function agySession(options: AgySessionOptions): Promise<{ exitCode
   const subagentsDir = join(brainRoot, sessionId, '.system_generated/subagents');
   const messagesDir = join(brainRoot, sessionId, '.system_generated/messages');
   const subagentNames = (await readdir(subagentsDir).catch(() => [])).filter(name => name.endsWith('.json')).sort();
-  const messageNames = (await readdir(messagesDir).catch(() => [])).filter(name => name.endsWith('.json')).sort();
+  const messageNames = (await readdir(messagesDir).catch(() => [])).filter(name => name.endsWith('.json') && name !== 'read.json').sort();
 
   const seenChildIds = new Set<string>();
   const subagents: AgySubagentBundle['subagents'] = [];
@@ -775,8 +775,26 @@ interface ValidatedInboxMessage {
   afterSeq?: number;
 }
 
+function unwrapChildOpeningPrompt(steps: Message[], mainSessionId: string): string {
+  const userStep = steps.find(s => s.type === 'USER_INPUT' && typeof s.content === 'string');
+  if (userStep) return unwrapUserRequest(userStep.content as string);
+  const firstStep = steps[0];
+  if (firstStep && firstStep.type === 'SYSTEM_MESSAGE' && typeof firstStep.content === 'string') {
+    const content = firstStep.content as string;
+    const blockMatch = /<SYSTEM_MESSAGE>\r?\n?([\s\S]*?)\r?\n?<\/SYSTEM_MESSAGE>/.exec(content);
+    const block = blockMatch ? blockMatch[1]! : '';
+    const senderPattern = new RegExp(`(?:^|\\s)sender=${escapeRegExp(mainSessionId)}(?=$|\\s)`);
+    if (senderPattern.test(block)) {
+      const contentMatch = /\bcontent=([\s\S]*)$/.exec(block);
+      if (contentMatch && contentMatch[1]!.trim()) return contentMatch[1]!.trim();
+    }
+  }
+  return '';
+}
+
 function validateInboxMessages(messages: unknown[], mainSessionId: string, knownChildren: ReadonlySet<string>): ValidatedInboxMessage[] {
   const validated: ValidatedInboxMessage[] = [];
+  const taskSenderPattern = new RegExp(`^${escapeRegExp(mainSessionId)}/task-[A-Za-z0-9_-]+$`);
   for (const raw of messages) {
     if (!isPlainObject(raw)) throw new Error('agy-subagents-malformed');
     const senders = new Set<string>();
@@ -789,8 +807,6 @@ function validateInboxMessages(messages: unknown[], mainSessionId: string, known
     if (senders.size === 0) throw new Error('agy-inbox-sender-missing');
     if (senders.size > 1) throw new Error('agy-inbox-contradictory-sender');
     const [sender] = [...senders];
-    if (!sender || !knownChildren.has(sender)) throw new Error(`agy-inbox-unknown-sender:${String(sender)}`);
-
     for (const key of RECIPIENT_KEYS) {
       if (raw[key] !== undefined) {
         if (typeof raw[key] !== 'string' || raw[key] !== mainSessionId) {
@@ -798,6 +814,8 @@ function validateInboxMessages(messages: unknown[], mainSessionId: string, known
         }
       }
     }
+    if (sender && taskSenderPattern.test(sender)) continue;
+    if (!sender || !knownChildren.has(sender)) throw new Error(`agy-inbox-unknown-sender:${String(sender)}`);
     const text = extractMessageText(raw);
     if (!text) throw new Error(`agy-inbox-empty:${sender}`);
     const afterSeq = typeof raw.afterSeq === 'number' && Number.isFinite(raw.afterSeq) ? raw.afterSeq : undefined;
@@ -1098,8 +1116,24 @@ export function parseAgy(
   }
 
   const parentSteps = parseJsonLines(nativeTranscript, 'agy-native-transcript');
-  for (const step of parentSteps) {
-    if (step.status !== 'DONE') throw new Error(`agy-transcript-step-not-done:${String(step.status)}`);
+  const bgTaskPattern = new RegExp(`Tool is running as a background task with task id:\\s*(${escapeRegExp(main)}/task-[A-Za-z0-9_-]+)`);
+  for (const [idx, step] of parentSteps.entries()) {
+    if (step.status === 'DONE') continue;
+    const taskMatch = step.type === 'GENERIC' && step.status === 'RUNNING' && typeof step.content === 'string'
+      ? bgTaskPattern.exec(step.content)
+      : null;
+    if (taskMatch) {
+      const taskId = taskMatch[1]!;
+      const taskSenderPattern = new RegExp(`(?:^|\\s)sender=${escapeRegExp(taskId)}(?=$|\\s)`);
+      const completedLater = parentSteps.slice(idx + 1).some(later =>
+        later.status === 'DONE' &&
+        later.type === 'SYSTEM_MESSAGE' &&
+        typeof later.content === 'string' &&
+        later.content.includes('<SYSTEM_MESSAGE>') &&
+        taskSenderPattern.test(later.content));
+      if (completedLater) continue;
+    }
+    throw new Error(`agy-transcript-step-not-done:${String(step.status)}`);
   }
 
   let bundle: AgySubagentBundle;
@@ -1170,8 +1204,7 @@ export function parseAgy(
     for (const step of childSteps) {
       if (step.status !== 'DONE') throw new Error(`agy-children-pending:${childId}`);
     }
-    const userStep = childSteps.find(s => s.type === 'USER_INPUT');
-    const openingPrompt = typeof userStep?.content === 'string' ? unwrapUserRequest(userStep.content) : '';
+    const openingPrompt = unwrapChildOpeningPrompt(childSteps, main);
     if (!openingPrompt) throw new Error(`agy-child-opening-missing:${childId}`);
 
     const typeName = typeof meta.subagentDescriptor?.typeName === 'string' ? meta.subagentDescriptor.typeName.trim() : '';
